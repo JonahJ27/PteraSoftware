@@ -1043,9 +1043,13 @@ class TestUnsteadyRingVortexLatticeMethodSolverWingWingInfluenceCache(
 
 
 class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
-    """This is a class with functions to test how a run chooses its collapsed ring
-    vortex kernel: the CPU's float64 kernel unless a free flight problem's
-    Approximations asks for kernel_precision="mixed"."""
+    """This is a class with functions to test which ring vortex kernels a run uses.
+
+    It uses the CPU's float64 kernels unless a free flight problem's Approximations asks
+    for kernel_precision="mixed", in which case the collapsed ring vortex calls go to
+    the GPU's mixed precision kernel and the Wing Wing influences to the GPU's float64
+    influence kernel.
+    """
 
     def _count_mixed_calls(self) -> tuple[list[int], Any]:
         """Returns a call counter and a stand in for the mixed precision kernel that
@@ -1064,19 +1068,70 @@ class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
 
         return calls, stand_in
 
+    def _count_influence_calls(self) -> tuple[list[int], Any]:
+        """Returns a call counter and a stand in for the GPU's Wing Wing influence
+        kernel that counts its calls and returns the CPU calculation's result (the
+        expanded kernel and the dot products with the normals, which the GPU kernel
+        matches bit for bit), so these tests run without a GPU.
+
+        :return: A one element list holding the call count, and the stand in.
+        """
+        calls = [0]
+        expanded = _aerodynamics_functions.expanded_velocities_from_ring_vortices
+
+        def stand_in(
+            points: np.ndarray,
+            normals: np.ndarray,
+            back_right: np.ndarray,
+            front_right: np.ndarray,
+            front_left: np.ndarray,
+            back_left: np.ndarray,
+            strengths: np.ndarray,
+            r_c0s: np.ndarray,
+            singularity_counts: np.ndarray,
+            nu: float = 0.0,
+            columns: np.ndarray | None = None,
+        ) -> np.ndarray:
+            calls[0] += 1
+            if columns is None:
+                columns = np.arange(strengths.shape[0])
+            velocities = expanded(
+                points,
+                back_right[columns],
+                front_right[columns],
+                front_left[columns],
+                back_left[columns],
+                strengths[columns],
+                np.asarray(r_c0s)[columns],
+                singularity_counts,
+                ages=None,
+                nu=nu,
+            )
+            result: np.ndarray = np.einsum(
+                "...k,...k->...", velocities, np.expand_dims(normals, axis=1)
+            )
+            return result
+
+        return calls, stand_in
+
     def test_plain_problem_uses_the_cpu_kernel(self) -> None:
         """Test that a run of a problem without Approximations never calls the mixed
         precision kernel or asks for the GPU."""
         solver = solver_fixtures.make_unsteady_ring_solver_fixture()
         calls, stand_in = self._count_mixed_calls()
+        influence_calls, influence_stand_in = self._count_influence_calls()
         with (
             patch.object(
                 _gpu_kernels, "collapsed_velocities_from_ring_vortices_mixed", stand_in
+            ),
+            patch.object(
+                _gpu_kernels, "wing_wing_influence_columns", influence_stand_in
             ),
             patch.object(_gpu, "require", side_effect=AssertionError("GPU asked for")),
         ):
             solver.run(prescribed_wake=False, show_progress=False)
         self.assertEqual(calls[0], 0)
+        self.assertEqual(influence_calls[0], 0)
         self.assertFalse(solver._mixed_precision_kernels)
 
     def test_free_flight_default_uses_the_cpu_kernel(self) -> None:
@@ -1084,17 +1139,25 @@ class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
         mixed precision kernel."""
         solver = solver_fixtures.make_free_flight_unsteady_ring_solver_fixture()
         calls, stand_in = self._count_mixed_calls()
-        with patch.object(
-            _gpu_kernels, "collapsed_velocities_from_ring_vortices_mixed", stand_in
+        influence_calls, influence_stand_in = self._count_influence_calls()
+        with (
+            patch.object(
+                _gpu_kernels, "collapsed_velocities_from_ring_vortices_mixed", stand_in
+            ),
+            patch.object(
+                _gpu_kernels, "wing_wing_influence_columns", influence_stand_in
+            ),
         ):
             solver.run(prescribed_wake=False, show_progress=False)
         self.assertEqual(calls[0], 0)
+        self.assertEqual(influence_calls[0], 0)
 
     def test_mixed_sends_every_collapsed_call_to_the_gpu_kernel(self) -> None:
         """Test that a free flight run with kernel_precision="mixed" asks for the GPU at
         its start, sends every collapsed ring vortex call to the mixed precision kernel
-        (and none to the CPU kernel), on both paths, and that the switch is off again
-        after the run."""
+        (and none to the CPU kernel) and every Wing Wing influence calculation to the
+        GPU's influence kernel (and none to the CPU's expanded kernel), on both paths,
+        and that the switch is off again after the run."""
         for use_arrays in (False, True):
             with self.subTest(use_arrays=use_arrays):
                 solver = solver_fixtures.make_free_flight_unsteady_ring_solver_fixture(
@@ -1103,12 +1166,21 @@ class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
                     )
                 )
                 calls, stand_in = self._count_mixed_calls()
+                influence_calls, influence_stand_in = self._count_influence_calls()
                 cpu_calls = [0]
                 cpu = _aerodynamics_functions.collapsed_velocities_from_ring_vortices
+                expanded_calls = [0]
+                expanded = (
+                    _aerodynamics_functions.expanded_velocities_from_ring_vortices
+                )
 
                 def counted_cpu(*args: Any, **kwargs: Any) -> np.ndarray:
                     cpu_calls[0] += 1
                     return cpu(*args, **kwargs)
+
+                def counted_expanded(*args: Any, **kwargs: Any) -> np.ndarray:
+                    expanded_calls[0] += 1
+                    return expanded(*args, **kwargs)
 
                 with (
                     patch.object(
@@ -1116,14 +1188,24 @@ class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
                         "collapsed_velocities_from_ring_vortices_mixed",
                         stand_in,
                     ),
+                    patch.object(
+                        _gpu_kernels, "wing_wing_influence_columns", influence_stand_in
+                    ),
                     patch.object(_gpu, "require") as require,
                 ):
-                    # The stand in calls the CPU kernel through its saved reference, so
-                    # only direct CPU calls reach this counter.
-                    with patch.object(
-                        _aerodynamics_functions,
-                        "collapsed_velocities_from_ring_vortices",
-                        counted_cpu,
+                    # The stand ins call the CPU kernels through their saved references,
+                    # so only direct CPU calls reach these counters.
+                    with (
+                        patch.object(
+                            _aerodynamics_functions,
+                            "collapsed_velocities_from_ring_vortices",
+                            counted_cpu,
+                        ),
+                        patch.object(
+                            _aerodynamics_functions,
+                            "expanded_velocities_from_ring_vortices",
+                            counted_expanded,
+                        ),
                     ):
                         solver.run(
                             prescribed_wake=False,
@@ -1133,7 +1215,36 @@ class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
                 require.assert_called_once_with()
                 self.assertGreater(calls[0], 0)
                 self.assertEqual(cpu_calls[0], 0)
+                self.assertGreater(influence_calls[0], 0)
+                self.assertEqual(expanded_calls[0], 0)
                 self.assertFalse(solver._mixed_precision_kernels)
+
+    def test_an_image_surface_keeps_the_cpu_influences(self) -> None:
+        """Test that with an image surface (ground effect), a run using the GPU kernels
+        still finds the full Wing Wing influences on the CPU, since the GPU kernel
+        doesn't include the reflected ring vortices, and that the result is the CPU
+        calculation's, image included."""
+        solver = solver_fixtures.make_unsteady_ring_solver_fixture()
+        solver.run(prescribed_wake=True, show_progress=False)
+        # A reflection across the plane z = -1, applied to the last time step's state.
+        reflection = np.diag([1.0, 1.0, -1.0, 1.0])
+        reflection[2, 3] = -2.0
+        expected = solver._full_wing_wing_influences(
+            np.zeros(3, dtype=np.int64), reflection
+        )
+        solver._mixed_precision_kernels = True
+        try:
+            with patch.object(
+                _gpu_kernels,
+                "wing_wing_influence_columns",
+                side_effect=AssertionError("GPU influences used with an image"),
+            ):
+                result = solver._full_wing_wing_influences(
+                    np.zeros(3, dtype=np.int64), reflection
+                )
+        finally:
+            solver._mixed_precision_kernels = False
+        np.testing.assert_array_equal(result, expected)
 
     def test_mixed_without_a_gpu_raises_at_the_start_of_the_run(self) -> None:
         """Test that kernel_precision="mixed" without the GPU libraries raises their

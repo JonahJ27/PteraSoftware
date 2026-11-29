@@ -1158,3 +1158,427 @@ def collapsed_velocities_from_ring_vortices_mixed(
     # reuses it.
     stackVInd_GP1__E: np.ndarray = plan.host_result[:, :3].copy()
     return stackVInd_GP1__E
+
+
+# The name of the file holding the CUDA source of the Wing Wing influence kernel, next
+# to this module. It is compiled separately from _gpu_kernels.cu, with options that make
+# its float64 arithmetic round as the CPU's does (see _influence_kernel).
+_INFLUENCE_SOURCE_FILE = "_gpu_influences.cu"
+
+# The number of threads per block of the influence kernel (along the columns).
+_INFLUENCE_THREADS = 128
+
+# The compiled influence kernel, once compiled, and None until then.
+_influence_compiled: Any = None
+
+
+def _influence_kernel() -> Any:
+    """Returns the compiled Wing Wing influence kernel, compiling it the first time.
+
+    It exists so the kernel is compiled once per process, and only when the GPU is used.
+
+    It reads _gpu_influences.cu and compiles it with --fmad=false and without
+    --use_fast_math, unlike _gpu_kernels.cu. --fmad=false keeps the compiler from fusing
+    a multiply and an add into one rounding (it does by default), and without fast math
+    float64 square roots and divisions are correctly rounded. So every operation rounds
+    as the CPU's does in _aerodynamics_functions._expanded_velocities_from_line_vortices
+    (compiled with fastmath off), and in the same order, the results are bit for bit the
+    CPU's.
+
+    :return: The wing_wing_influences kernel.
+    """
+    global _influence_compiled
+
+    # Compile the kernel only on the first call, and reuse it after.
+    if _influence_compiled is None:
+        # CuPy, which compiles CUDA source at run time (through NVRTC).
+        cupy, _ = _gpu.require()
+
+        # Read the CUDA source from the installed package (MANIFEST.in ships it next to
+        # this module).
+        source = (
+            importlib.resources.files("pterasoftware")
+            .joinpath(_INFLUENCE_SOURCE_FILE)
+            .read_text(encoding="utf-8")
+        )
+
+        # Compile it with --fmad=false, so no multiply and add is fused into one
+        # rounding. Leaving out --use_fast_math keeps square roots and divisions
+        # correctly rounded.
+        module = cupy.RawModule(code=source, options=("--fmad=false",))
+
+        # The kernel function, by its extern "C" name in the source.
+        _influence_compiled = module.get_function("wing_wing_influences")
+    return _influence_compiled
+
+
+# Compiled with fastmath off, as _expanded_velocities_from_line_vortices is, so that its
+# terms have the CPU kernel's bits.
+@njit(cache=True)
+def _pack_influence_inputs(
+    stackP_GP1_CgP1: np.ndarray,
+    stackUnitNormals_GP1: np.ndarray,
+    stackBrrvp_GP1_CgP1: np.ndarray,
+    stackFrrvp_GP1_CgP1: np.ndarray,
+    stackFlrvp_GP1_CgP1: np.ndarray,
+    stackBlrvp_GP1_CgP1: np.ndarray,
+    strengths: np.ndarray,
+    r_c0s: np.ndarray,
+    nu: float,
+    columns: np.ndarray,
+    singularity_counts: np.ndarray,
+    doubles: np.ndarray,
+) -> None:
+    """Writes every input of the Wing Wing influence kernel into one float64 host array,
+    which the caller copies to the GPU at once, and counts the degenerate legs.
+
+    It replaces, for the GPU kernel, the per vortex loop of
+    _aerodynamics_functions._expanded_velocities_from_line_vortices (which finds each
+    leg's c1, c2, and valid flag, and counts the degenerate legs), run for each leg as
+    expanded_velocities_from_ring_vortices runs it, with the same formulas, in the same
+    order, compiled the same way (fastmath off), so its terms and count are the CPU's.
+    It exists because that loop is inside the CPU kernel, which returns only velocities.
+    The ring vortices have no ages (bound ring vortices), so each age is 0.0, as the
+    CPU's wrapper makes it.
+
+    The layout, with n points and c columns, is rowsCpp_GP1_CgP1 (3n values),
+    rowsUnitNormals_GP1 (3n), rowsRvp_GP1_CgP1 (12c), c1s (c), c2s (4c), and valid (4c),
+    each as the header comment of _gpu_influences.cu describes (one component per row,
+    the rows prefix of docs/AXES_POINTS_AND_FRAMES.md).
+
+    :param stackP_GP1_CgP1: A (N,3) ndarray of floats of the collocation points (in the
+        first Airplane's geometry axes, relative to the first Airplane's CG). The units
+        are in meters.
+    :param stackUnitNormals_GP1: A (N,3) ndarray of floats of the points' unit normals
+        (in the first Airplane's geometry axes).
+    :param stackBrrvp_GP1_CgP1: A (M,3) ndarray of floats of the M ring vortices' back
+        right vertices (in the first Airplane's geometry axes, relative to the first
+        Airplane's CG). The units are in meters.
+    :param stackFrrvp_GP1_CgP1: The same for their front right vertices.
+    :param stackFlrvp_GP1_CgP1: The same for their front left vertices.
+    :param stackBlrvp_GP1_CgP1: The same for their back left vertices.
+    :param strengths: A (M,) ndarray of floats of the ring vortices' strengths. The
+        units are in meters squared per second.
+    :param r_c0s: A (M,4) ndarray of floats of the ring vortices' legs' initial core
+        radii. The units are in meters.
+    :param nu: The kinematic viscosity. The units are in meters squared per second.
+    :param columns: A (C,) ndarray of ints of the ring vortices to compute, in column
+        order.
+    :param singularity_counts: A (3,) ndarray of int64. Index 0 (degenerate legs) is
+        incremented in place.
+    :param doubles: A (6N+21C,) ndarray of float64 that this fills.
+    :return: None
+    """
+    num_points = stackP_GP1_CgP1.shape[0]
+    num_columns = columns.shape[0]
+
+    # Views of each array's part of doubles, in the kernel's order, shaped as the kernel
+    # reads them (the views copy nothing, so writing them fills doubles).
+
+    # The collocation points: 3 rows (x, y, z) of num_points.
+    rowsCpp_GP1_CgP1 = doubles[0 : 3 * num_points].reshape((3, num_points))
+
+    # The points' unit normals, in the same layout.
+    rowsUnitNormals_GP1 = doubles[3 * num_points : 6 * num_points].reshape(
+        (3, num_points)
+    )
+
+    # Where the ring vortices' arrays start, after the points' 6 rows.
+    rest = 6 * num_points
+
+    # The ring vortices' vertices: 12 rows of num_columns (the four vertices' x, then
+    # their y, then their z).
+    rowsRvp_GP1_CgP1 = doubles[rest : rest + 12 * num_columns].reshape(
+        (12, num_columns)
+    )
+
+    # Each ring vortex's c1: 1 row.
+    c1s = doubles[rest + 12 * num_columns : rest + 13 * num_columns]
+
+    # Each leg's c2: 4 rows, one per leg.
+    c2s = doubles[rest + 13 * num_columns : rest + 17 * num_columns].reshape(
+        (4, num_columns)
+    )
+
+    # Each leg's valid flag: 4 rows, one per leg.
+    valid = doubles[rest + 17 * num_columns : rest + 21 * num_columns].reshape(
+        (4, num_columns)
+    )
+
+    # Copy each point and its normal into their rows, one component per row.
+    for point in range(num_points):
+        for axis in range(3):
+            rowsCpp_GP1_CgP1[axis, point] = stackP_GP1_CgP1[point, axis]
+            rowsUnitNormals_GP1[axis, point] = stackUnitNormals_GP1[point, axis]
+
+    for column in range(num_columns):
+        # The ring vortex this column holds.
+        ring = columns[column]
+
+        # Copy its four vertices into their rows: for each axis, row 4 * axis + vertex.
+        # The vertices are numbered 0 back right, 1 front right, 2 front left, and 3
+        # back left.
+        for axis in range(3):
+            rowsRvp_GP1_CgP1[4 * axis, column] = stackBrrvp_GP1_CgP1[ring, axis]
+            rowsRvp_GP1_CgP1[4 * axis + 1, column] = stackFrrvp_GP1_CgP1[ring, axis]
+            rowsRvp_GP1_CgP1[4 * axis + 2, column] = stackFlrvp_GP1_CgP1[ring, axis]
+            rowsRvp_GP1_CgP1[4 * axis + 3, column] = stackBlrvp_GP1_CgP1[ring, axis]
+
+        # c1, its strength over 4 pi: the CPU's vortex_c1, the same for all four legs.
+        c1s[column] = strengths[ring] / _FOUR_PI
+
+    # Each leg's terms, as each of the CPU wrapper's four leg launches finds them: r0
+    # from the leg's start vertex to its end vertex, a degenerate leg (shorter than
+    # _EPS) counted and marked invalid, and otherwise the core radius (at least
+    # _CORE_FRACTION of the length, with the age 0.0 of a bound ring vortex) and c2. The
+    # loop over legs is outside the loop over columns, so the degenerate legs are
+    # counted in the CPU's order (all right legs, then all front legs, and so on).
+    for leg in range(4):
+        # Leg leg runs from vertex leg to the next vertex around the ring vortex.
+        end_vertex = (leg + 1) % 4
+        for column in range(num_columns):
+            ring = columns[column]
+
+            # Start the leg degenerate, since doubles is a reused buffer.
+            c2s[leg, column] = 0.0
+            valid[leg, column] = 0.0
+
+            # r0: from the leg's start vertex to its end vertex (rows leg, 4 + leg, and
+            # 8 + leg hold the start vertex's x, y, and z).
+            r0X_GP1 = (
+                rowsRvp_GP1_CgP1[end_vertex, column] - rowsRvp_GP1_CgP1[leg, column]
+            )
+            r0Y_GP1 = (
+                rowsRvp_GP1_CgP1[4 + end_vertex, column]
+                - rowsRvp_GP1_CgP1[4 + leg, column]
+            )
+            r0Z_GP1 = (
+                rowsRvp_GP1_CgP1[8 + end_vertex, column]
+                - rowsRvp_GP1_CgP1[8 + leg, column]
+            )
+
+            # r0's length, the leg's length.
+            r0 = math.sqrt(r0X_GP1**2.0 + r0Y_GP1**2.0 + r0Z_GP1**2.0)
+
+            # A degenerate leg, whose start and end vertices coincide: count it as the
+            # CPU's pre pass does, and leave it invalid.
+            if r0 < _EPS:
+                singularity_counts[0] += 1
+                continue
+
+            # The ring vortex's strength, and its age, 0.0 for a bound ring vortex.
+            strength = strengths[ring]
+            age = 0.0
+
+            # The initial core radius, raised to the numerical floor: _CORE_FRACTION of
+            # the leg's length.
+            r_c0 = max(r_c0s[ring, leg], _CORE_FRACTION * r0)
+
+            # The core radius squared, grown by Lamb-Oseen diffusion with Squire's
+            # parameter. With the age 0.0 the growth term is 0.0, but it is computed as
+            # the CPU computes it, so the result has the CPU's bits.
+            r_c_sq = r_c0**2.0 + _FOUR_LAMB * (nu + _SQUIRE * abs(strength)) * age
+
+            # c2, the leg's length squared times its core radius squared: the term the
+            # core adds to the Biot-Savart denominator.
+            c2s[leg, column] = r0**2.0 * r_c_sq
+
+            # Mark the leg valid, so the kernel computes it.
+            valid[leg, column] = 1.0
+
+
+def wing_wing_influence_columns(
+    stackP_GP1_CgP1: np.ndarray,
+    stackUnitNormals_GP1: np.ndarray,
+    stackBrrvp_GP1_CgP1: np.ndarray,
+    stackFrrvp_GP1_CgP1: np.ndarray,
+    stackFlrvp_GP1_CgP1: np.ndarray,
+    stackBlrvp_GP1_CgP1: np.ndarray,
+    strengths: np.ndarray,
+    r_c0s: np.ndarray,
+    singularity_counts: np.ndarray,
+    nu: float = 0.0,
+    columns: np.ndarray | None = None,
+) -> np.ndarray:
+    """Finds Wing Wing influence coefficients (observed from the Earth frame) on the
+    GPU, in float64, bit for bit as the CPU finds them.
+
+    It replaces, when the run uses the GPU kernels, the CPU's calculation in
+    UnsteadyRingVortexLatticeMethodSolver._calculate_wing_wing_influences and
+    _full_wing_wing_influences, which is
+    _aerodynamics_functions.expanded_velocities_from_ring_vortices for the columns' ring
+    vortices, followed by np.einsum's dot product of those velocities with the unit
+    normals. It gives the same singularity counts. It exists because that calculation
+    took about 0.5 to 0.8 ms per call on the CPU (about 11% of a mixed precision FAAV
+    run), and the GPU computes it in about 0.1 ms. Unlike
+    collapsed_velocities_from_ring_vortices_mixed, it is float64 throughout: the
+    coefficients form the linear system for the strengths, which amplifies their errors
+    (see _gpu_influences.cu). Its arithmetic rounds as the CPU's does, in the same order
+    (see _influence_kernel), so the coefficients and counts are the CPU's, bit for bit
+    (tests/unit/test_gpu_kernels.py checks this).
+
+    :param stackP_GP1_CgP1: A (N,3) ndarray of floats of the collocation points (in the
+        first Airplane's geometry axes, relative to the first Airplane's CG). The units
+        are in meters.
+    :param stackUnitNormals_GP1: A (N,3) ndarray of floats of the points' unit normals
+        (in the first Airplane's geometry axes).
+    :param stackBrrvp_GP1_CgP1: A (M,3) ndarray of floats of the M bound ring vortices'
+        back right vertices (in the first Airplane's geometry axes, relative to the
+        first Airplane's CG). The units are in meters.
+    :param stackFrrvp_GP1_CgP1: The same for their front right vertices.
+    :param stackFlrvp_GP1_CgP1: The same for their front left vertices.
+    :param stackBlrvp_GP1_CgP1: The same for their back left vertices.
+    :param strengths: A (M,) ndarray of floats of the ring vortices' strengths (1.0 each
+        for the influence coefficients). The units are in meters squared per second.
+    :param r_c0s: A (M,4) ndarray of floats of the ring vortices' legs' initial core
+        radii, as for expanded_velocities_from_ring_vortices. The units are in meters.
+    :param singularity_counts: A (3,) ndarray of int64 of the cumulative singularity
+        counts, as for expanded_velocities_from_ring_vortices. Counts are incremented in
+        place.
+    :param nu: The kinematic viscosity. The units are in meters squared per second. The
+        default is 0.0.
+    :param columns: A (C,) ndarray of ints of the ring vortices whose columns to find,
+        in order, or None for all M. The default is None.
+    :return: A (N,C) ndarray of floats of the influence coefficients: column c is ring
+        vortex columns[c]'s. They are dimensionless.
+    """
+    num_points = stackP_GP1_CgP1.shape[0]
+
+    # Without columns, find every ring vortex's column, in order.
+    if columns is None:
+        columns = np.arange(strengths.shape[0])
+
+    # The column indices as contiguous int64, as the Numba packer expects.
+    columns = np.ascontiguousarray(columns, dtype=np.int64)
+    num_columns = columns.shape[0]
+
+    # Step 1 (CPU): pack the inputs into the workspace's pinned buffer, and count the
+    # degenerate legs (as the CPU counts them, even when there are no points).
+
+    # Make the workspace on the first GPU call (it is shared with the collapsed kernel).
+    global _workspace
+    if _workspace is None:
+        _workspace = _Workspace()
+
+    # The number of float64 inputs: 6 per point (its position and normal) and 21 per
+    # column (12 vertex components, c1, 4 c2, and 4 valid flags).
+    count = 6 * num_points + 21 * num_columns
+
+    # The result's bytes: 8 per coefficient (float64) plus 1 per hit code (a byte).
+    result_bytes = 9 * num_points * num_columns
+
+    # Grow the workspace's buffers if this call needs more: 8 bytes per input, no work
+    # arrays, and the result (at least 1 byte, so an empty call still makes the buffer).
+    _workspace.ensure(8 * count, 0, max(result_bytes, 1))
+
+    # ensure made both host buffers, so they aren't None.
+    assert _workspace.host_inputs is not None
+    assert _workspace.host_results is not None
+
+    # The pinned input bytes this call uses, as float64 values for the packer.
+    host_doubles = _workspace.host_inputs[: 8 * count].view(np.float64)
+
+    # Pack the inputs (in contiguous float64, as Numba needs) and count the degenerate
+    # legs.
+    _pack_influence_inputs(
+        np.ascontiguousarray(stackP_GP1_CgP1, dtype=float),
+        np.ascontiguousarray(stackUnitNormals_GP1, dtype=float),
+        np.ascontiguousarray(stackBrrvp_GP1_CgP1, dtype=float),
+        np.ascontiguousarray(stackFrrvp_GP1_CgP1, dtype=float),
+        np.ascontiguousarray(stackFlrvp_GP1_CgP1, dtype=float),
+        np.ascontiguousarray(stackBlrvp_GP1_CgP1, dtype=float),
+        np.ascontiguousarray(strengths, dtype=float),
+        np.ascontiguousarray(r_c0s, dtype=float),
+        float(nu),
+        columns,
+        singularity_counts,
+        host_doubles,
+    )
+
+    # Nothing to compute, so skip the GPU (the degenerate legs are already counted).
+    if num_points == 0 or num_columns == 0:
+        return np.zeros((num_points, num_columns), dtype=float)
+
+    # Step 2: copy the inputs to the GPU in one copy, and take views of each array.
+
+    # CuPy, and the compiled kernel (compiled on the first call).
+    cupy, _ = _gpu.require()
+    kernel = _influence_kernel()
+
+    # The GPU input bytes this call uses, filled from the pinned host bytes in one copy.
+    device_bytes = _workspace.device_inputs[: 8 * count]
+    device_bytes.set(_workspace.host_inputs[: 8 * count])
+
+    # The GPU bytes as float64 values, for the kernel's array views below.
+    doubles = device_bytes.view(cupy.float64)
+
+    # The points' values per array (3 per point), the number of columns, and where the
+    # ring vortices' arrays start (after the points and the normals).
+    p = 3 * num_points
+    c = num_columns
+    rest = 2 * p
+
+    # The outputs, in the workspace's pinned host memory, which the kernel writes into
+    # directly (see _Workspace.device_results): the coefficients, then the hit codes.
+
+    # The GPU's view of the result memory.
+    results = _workspace.device_results
+
+    # The coefficients: num_points * c float64 values.
+    device_influences = results[: 8 * num_points * c].view(cupy.float64)
+
+    # The hit codes: num_points * c bytes after them.
+    device_hit_codes = results[8 * num_points * c : 9 * num_points * c]
+
+    # The CPU's views of the same memory: the coefficients as a (num_points, c) matrix,
+    # and the hit codes.
+    host_influences = (
+        _workspace.host_results[: 8 * num_points * c]
+        .view(np.float64)
+        .reshape(num_points, c)
+    )
+    host_hit_codes = _workspace.host_results[8 * num_points * c : 9 * num_points * c]
+
+    # Step 3 (GPU): one thread per (point, column), in blocks along the columns.
+    kernel(
+        # The grid: enough blocks of _INFLUENCE_THREADS to cover the columns (rounded
+        # up), by one row of blocks per point.
+        (-(-c // _INFLUENCE_THREADS), num_points),
+        # The block: _INFLUENCE_THREADS threads.
+        (_INFLUENCE_THREADS,),
+        # The arguments, in the order of the kernel's C parameters:
+        (
+            # the points,
+            doubles[0:p],
+            # their unit normals,
+            doubles[p : 2 * p],
+            # the ring vortices' vertices,
+            doubles[rest : rest + 12 * c],
+            # the c1s,
+            doubles[rest + 12 * c : rest + 13 * c],
+            # the c2s,
+            doubles[rest + 13 * c : rest + 17 * c],
+            # the valid flags,
+            doubles[rest + 17 * c : rest + 21 * c],
+            # the counts, as C ints,
+            np.int32(num_points),
+            np.int32(c),
+            # and the outputs.
+            device_influences,
+            device_hit_codes,
+        ),
+    )
+
+    # Wait for the GPU to finish, so the outputs are in the pinned host memory.
+    cupy.cuda.get_current_stream().synchronize()
+
+    # Count the vertex hits, if there are any: each code's low 3 bits are its start
+    # vertex hits (the CPU's index 1), and the bits above them its end vertex hits
+    # (index 2).
+    if host_hit_codes.any():
+        singularity_counts[1] += int((host_hit_codes & 7).sum())
+        singularity_counts[2] += int((host_hit_codes >> 3).sum())
+
+    # Copy the coefficients out of the pinned buffer, which the next call reuses.
+    influences: np.ndarray = host_influences.copy()
+    return influences

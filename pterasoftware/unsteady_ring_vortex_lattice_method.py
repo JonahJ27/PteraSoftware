@@ -1737,7 +1737,26 @@ class UnsteadyRingVortexLatticeMethodSolver:
             # it), then overwrite only the changed rings' columns.
             assert cache is not None
             influences = np.array(cache.influences)
-            if changed_columns.size:
+            if changed_columns.size and self._mixed_precision_kernels:
+                # Changed for speed: a run using the GPU kernels finds the changed
+                # columns on the GPU, in float64, bit for bit as the CPU branch below
+                # does (see _gpu_kernels.wing_wing_influence_columns).
+                influences[:, changed_columns] = (
+                    _gpu_kernels.wing_wing_influence_columns(
+                        self.stackCpp_GP1_CgP1,
+                        self.stackUnitNormals_GP1,
+                        self.stackBrbrvp_GP1_CgP1,
+                        self.stackFrbrvp_GP1_CgP1,
+                        self.stackFlbrvp_GP1_CgP1,
+                        self.stackBlbrvp_GP1_CgP1,
+                        self._current_bound_vortex_strengths,
+                        r_c0s,
+                        singularity_counts,
+                        nu=self.current_operating_point.nu,
+                        columns=changed_columns,
+                    )
+                )
+            elif changed_columns.size:
                 # Find the normalized velocities induced at every collocation point by
                 # only the changed rings, then take their dot products with the unit
                 # normals, exactly as the full calculation does for every ring. The
@@ -1824,6 +1843,28 @@ class UnsteadyRingVortexLatticeMethodSolver:
             surfaceReflect_T_act_GP1_CgP1, or None without an image surface.
         :return: A (N,N) ndarray of floats of the Wing Wing influence coefficients.
         """
+        # Changed for speed: a run using the GPU kernels finds every column on the GPU,
+        # in float64, bit for bit as the calculation below does (see
+        # _gpu_kernels.wing_wing_influence_columns), except with an image surface, whose
+        # reflected contribution the GPU kernel doesn't include, so that case keeps the
+        # calculation below.
+        if self._mixed_precision_kernels and surfaceReflect_T_act_GP1_CgP1 is None:
+            gpuWingWingInfluences__E: np.ndarray = (
+                _gpu_kernels.wing_wing_influence_columns(
+                    self.stackCpp_GP1_CgP1,
+                    self.stackUnitNormals_GP1,
+                    self.stackBrbrvp_GP1_CgP1,
+                    self.stackFrbrvp_GP1_CgP1,
+                    self.stackFlbrvp_GP1_CgP1,
+                    self.stackBlbrvp_GP1_CgP1,
+                    self._current_bound_vortex_strengths,
+                    self._current_bound_r_c0s,
+                    singularity_counts,
+                    nu=self.current_operating_point.nu,
+                )
+            )
+            return gpuWingWingInfluences__E
+
         # Find the 2D ndarray of normalized velocities (in the first Airplane's geometry
         # axes, observed from the Earth frame) induced at each Panel's collocation point
         # by each bound ring vortex. The answer is normalized because the solver's list

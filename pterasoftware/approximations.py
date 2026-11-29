@@ -123,20 +123,22 @@ class Approximations:
     kernel_precision: "float64" (the default) computes every ring vortex's induced
     velocity on the CPU in float64. "mixed" computes the collapsed ring vortex
     velocities (the wake's influence on the Wings, the loads' velocities, and the free
-    wake's convection) on an NVIDIA GPU, in float32 except the point and leg pairs
-    within the near distance of a leg, which stay float64 (see
-    _gpu_kernels.near_distance: float64 where float32's estimated relative error, its
-    unit roundoff times the coordinates' extent over the distance to the leg, exceeds
-    1e-5, which is within about 1 cm of a leg on the FAAV). It needs CuPy and a CUDA GPU
-    (pip install -r requirements_gpu.txt), and a run raises an error at its start if
-    they are missing. Unlike the other options, it changes the equations' evaluation,
-    not the coupling's path: each kernel call's velocities differ from float64's by
-    about 1e-6 of the call's peak velocity (at most about 5e-6), and in ensembles of
-    free flights its effect on the forces was within the noise of a 1e-6 m/s change in
-    the air speed (experimental/float32_study/RESULTS.md). On the FAAV flap driven free
-    flight example it made the run about 1.4 times faster on an RTX 5070 Ti (more with
-    longer wakes: 3.7 times with a 6 flap wake). fast() and fast_coarse() leave it at
-    "float64", since they can't assume a GPU.
+    wake's convection) on an NVIDIA GPU, and the Wing Wing influence coefficients too
+    (those in float64, bit for bit the CPU's, since they form the linear system). The
+    collapsed velocities are in float32 except the point and leg pairs within the near
+    distance of a leg, which stay float64 (see _gpu_kernels.near_distance: float64 where
+    float32's estimated relative error, its unit roundoff times the coordinates' extent
+    over the distance to the leg, exceeds 1e-5, which is within about 1 cm of a leg on
+    the FAAV). It needs CuPy and a CUDA GPU (pip install -r requirements_gpu.txt), and a
+    run raises an error at its start if they are missing. Unlike the other options, it
+    changes the equations' evaluation, not the coupling's path: each kernel call's
+    velocities differ from float64's by about 1e-6 of the call's peak velocity (at most
+    about 5e-6), and in ensembles of free flights its effect on the forces was within
+    the noise of a 1e-6 m/s change in the air speed
+    (experimental/float32_study/RESULTS.md). On the FAAV flap driven free flight example
+    it made the run about 1.6 times faster on an RTX 5070 Ti (more with longer wakes:
+    3.7 times with a 6 flap wake). fast() and fast_coarse() leave it at "float64", since
+    they can't assume a GPU.
     """
 
     __slots__ = (

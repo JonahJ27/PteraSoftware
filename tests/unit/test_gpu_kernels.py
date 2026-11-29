@@ -7,7 +7,7 @@ import numpy as np
 
 # noinspection PyProtectedMember
 from pterasoftware import _aerodynamics_functions, _gpu, _gpu_kernels
-from tests.unit.fixtures import gpu_kernels_fixtures
+from tests.unit.fixtures import gpu_kernels_fixtures, solver_fixtures
 
 # The largest error accepted for the mixed precision kernel, relative to the call's peak
 # velocity. The kernel's measured errors are at most about 5e-6 (median about 7e-7); a
@@ -705,6 +705,212 @@ class TestCollapsedVelocitiesFromRingVorticesMixed(unittest.TestCase):
         firsts = [run(index) for index in range(len(shapes))]
         for index in (2, 0, 1, 1, 0, 2):
             np.testing.assert_array_equal(run(index), firsts[index])
+
+
+@unittest.skipUnless(_gpu.available(), "needs CuPy, numba-cuda, and a CUDA GPU")
+class TestWingWingInfluenceColumns(unittest.TestCase):
+    """This is a class with functions to test the GPU's float64 Wing Wing influence
+    kernel against the CPU calculation it replaces (the expanded kernel, then the dot
+    products with the normals), which it must match bit for bit, on a machine with a
+    CUDA GPU."""
+
+    fixture: dict[str, np.ndarray]
+    bound: _Rings
+    normals: np.ndarray
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Make the wing fixture and random unit normals at its collocation points."""
+        cls.fixture = gpu_kernels_fixtures.make_wing_and_wake_fixture()
+        cls.bound = _rings(cls.fixture, "bound_")
+        generator = np.random.default_rng(3)
+        normals = generator.normal(size=(cls.fixture["collocation_points"].shape[0], 3))
+        cls.normals = normals / np.linalg.norm(normals, axis=1, keepdims=True)
+
+    @staticmethod
+    def _both(
+        points: np.ndarray,
+        normals: np.ndarray,
+        rings: _Rings,
+        strengths: np.ndarray,
+        r_c0s: np.ndarray,
+        nu: float,
+        columns: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Returns the CPU's and the GPU's influences and singularity counts.
+
+        :param points: The (N,3) points.
+        :param normals: The (N,3) unit normals.
+        :param rings: The back right, front right, front left, and back left vertices.
+        :param strengths: The (M,) strengths.
+        :param r_c0s: The (M,4) initial core radii.
+        :param nu: The kinematic viscosity.
+        :param columns: The ring vortices whose columns to find, or None for all.
+        :return: The CPU and GPU influences, then the CPU and GPU counts.
+        """
+        indices = np.arange(strengths.shape[0]) if columns is None else columns
+        cpu_counts = np.zeros(3, dtype=np.int64)
+        velocities = _aerodynamics_functions.expanded_velocities_from_ring_vortices(
+            points,
+            rings[0][indices],
+            rings[1][indices],
+            rings[2][indices],
+            rings[3][indices],
+            strengths[indices],
+            r_c0s[indices],
+            cpu_counts,
+            ages=None,
+            nu=nu,
+        )
+        cpu = np.einsum("...k,...k->...", velocities, np.expand_dims(normals, axis=1))
+        gpu_counts = np.zeros(3, dtype=np.int64)
+        gpu = _gpu_kernels.wing_wing_influence_columns(
+            points,
+            normals,
+            rings[0],
+            rings[1],
+            rings[2],
+            rings[3],
+            strengths,
+            r_c0s,
+            gpu_counts,
+            nu=nu,
+            columns=columns,
+        )
+        return cpu, gpu, cpu_counts, gpu_counts
+
+    def _assert_bit_for_bit(
+        self,
+        cpu: np.ndarray,
+        gpu: np.ndarray,
+        cpu_counts: np.ndarray,
+        gpu_counts: np.ndarray,
+    ) -> None:
+        """Asserts the influences are bit for bit equal (as unsigned integers, so even
+        -0.0 and 0.0 differ) and the counts are equal.
+
+        :param cpu: The CPU influences.
+        :param gpu: The GPU influences.
+        :param cpu_counts: The CPU counts.
+        :param gpu_counts: The GPU counts.
+        :return: None
+        """
+        self.assertEqual(gpu.shape, cpu.shape)
+        np.testing.assert_array_equal(gpu.view(np.uint64), cpu.view(np.uint64))
+        np.testing.assert_array_equal(gpu_counts, cpu_counts)
+
+    def test_every_column_on_the_wing(self) -> None:
+        """Test the full matrix on the fixture's wing, with zero cores (the numerical
+        floor) and with nonzero cores and nu, bit for bit."""
+        m = self.bound[0].shape[0]
+        for r_c0, nu in ((0.0, 0.0), (0.006, 1.5e-5)):
+            with self.subTest(r_c0=r_c0, nu=nu):
+                self._assert_bit_for_bit(
+                    *self._both(
+                        self.fixture["collocation_points"],
+                        self.normals,
+                        self.bound,
+                        np.ones(m),
+                        np.full((m, 4), r_c0),
+                        nu,
+                        None,
+                    )
+                )
+
+    def test_a_subset_of_columns_in_any_order(self) -> None:
+        """Test a subset of the columns, out of order and with a repeat, as the solver's
+        changed columns, bit for bit: column c is ring vortex columns[c]'s."""
+        m = self.bound[0].shape[0]
+        self._assert_bit_for_bit(
+            *self._both(
+                self.fixture["collocation_points"],
+                self.normals,
+                self.bound,
+                np.ones(m),
+                np.zeros((m, 4)),
+                0.0,
+                np.array([40, 3, 17, 3, 5]),
+            )
+        )
+
+    def test_a_solver_s_real_geometry(self) -> None:
+        """Test the full matrix on a solved problem's real collocation points, unit
+        normals, and bound ring vortices (with its trailing edge core radii), bit for
+        bit.
+
+        It is the case that showed the dot product's order mattered: NumPy's einsum adds
+        the three terms as (x + z) + y.
+        """
+        solver = solver_fixtures.make_unsteady_ring_solver_fixture()
+        solver.run(prescribed_wake=True, show_progress=False)
+        rings: _Rings = (
+            solver.stackBrbrvp_GP1_CgP1,
+            solver.stackFrbrvp_GP1_CgP1,
+            solver.stackFlbrvp_GP1_CgP1,
+            solver.stackBlbrvp_GP1_CgP1,
+        )
+        m = rings[0].shape[0]
+        r_c0s = np.zeros((m, 4))
+        r_c0s[: m // 2, 3] = 0.003
+        self._assert_bit_for_bit(
+            *self._both(
+                solver.stackCpp_GP1_CgP1,
+                solver.stackUnitNormals_GP1,
+                rings,
+                np.ones(m),
+                r_c0s,
+                1.5e-5,
+                None,
+            )
+        )
+
+    def test_degenerate_legs_and_points_on_vertices(self) -> None:
+        """Test degenerate legs and points exactly on vertices: the same influences and
+        the same counts (degenerate legs, start vertex hits, end vertex hits)."""
+        rings = _copy(self.bound)
+        rings[1][:3] = rings[0][:3]
+        points = np.vstack(
+            [self.fixture["collocation_points"], rings[0][:5], rings[2][7:9]]
+        )
+        generator = np.random.default_rng(5)
+        normals = generator.normal(size=(points.shape[0], 3))
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        m = rings[0].shape[0]
+        cpu, gpu, cpu_counts, gpu_counts = self._both(
+            points, normals, rings, np.ones(m), np.zeros((m, 4)), 0.0, None
+        )
+        self.assertEqual(cpu_counts[0], 3)
+        self.assertGreater(cpu_counts[1], 0)
+        self.assertGreater(cpu_counts[2], 0)
+        self._assert_bit_for_bit(cpu, gpu, cpu_counts, gpu_counts)
+
+    def test_no_points_or_no_columns(self) -> None:
+        """Test that no points or no columns give an empty result of the right shape,
+        and that the degenerate legs are still counted with no points, as on the CPU."""
+        rings = _copy(self.bound)
+        rings[1][:2] = rings[0][:2]
+        m = rings[0].shape[0]
+        cpu, gpu, cpu_counts, gpu_counts = self._both(
+            np.zeros((0, 3)),
+            np.zeros((0, 3)),
+            rings,
+            np.ones(m),
+            np.zeros((m, 4)),
+            0.0,
+            None,
+        )
+        self.assertEqual(gpu.shape, (0, m))
+        np.testing.assert_array_equal(gpu_counts, cpu_counts)
+        _, gpu, _, _ = self._both(
+            self.fixture["collocation_points"],
+            self.normals,
+            rings,
+            np.ones(m),
+            np.zeros((m, 4)),
+            0.0,
+            np.zeros(0, dtype=np.int64),
+        )
+        self.assertEqual(gpu.shape, (self.fixture["collocation_points"].shape[0], 0))
 
 
 if __name__ == "__main__":
