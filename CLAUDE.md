@@ -89,6 +89,8 @@ Requires Python 3.11, but active development is done in 3.14
     - `_fixed_point_relaxation.py`: Pure fixed-point relaxation helpers (weighted norm, convergence test, Aitken relaxation factor) for the strong-coupling sub-iteration
     - `_functions.py`: Shared utility functions
     - `_gpu.py`: Finds and prepares the optional GPU libraries (CuPy and numba-cuda, from `requirements_gpu.txt`), which are imported only when GPU support is used
+    - `_gpu_kernels.cu`: The CUDA C++ source of the mixed precision kernel's GPU passes, read and compiled at run time by `_gpu_kernels.py` (shipped through `MANIFEST.in`)
+    - `_gpu_kernels.py`: The GPU's mixed precision collapsed ring vortex kernel (float32 except the point and leg pairs within the near distance, which stay float64) and its near distance law, used when a free flight problem's `Approximations` sets `kernel_precision="mixed"`
     - `_loads_arrays.py`: The unsteady solvers' array path's loads: the parts of both force methods that used to walk the Panels, each Airplane's and Wing's totals and coefficients (`StepLoads`), and the aeroelastic strip leading edge moments
     - `_logging.py`: Contains the function for setting up logging
     - `_mesh_arrays.py`: Array meshing for the unsteady solvers' array path: each Wing's per run `MeshPlan` and `mesh_wing_arrays`, which meshes a Wing from its `WingStepParameters` into a `WingMesh` (its Panel corners, span, and z axis) without building any objects

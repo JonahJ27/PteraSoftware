@@ -119,14 +119,27 @@ MAX_WAKE_ROWS: int | None = MAX_WAKE_FLAPS * STEPS_PER_FLAP
 #     exact run closely.
 APPROXIMATIONS = "coarse"
 
+# Define the ring vortex kernels' precision (Approximations' kernel_precision). Set it
+# to one of:
+#   - "float64": every induced velocity on the CPU in float64 (the reference results).
+#   - "mixed": the wake's and the Wings' induced velocities on an NVIDIA GPU, in float32
+#     except the point and leg pairs close to a leg, which stay float64. It needs CuPy
+#     and a CUDA GPU (pip install -r requirements_gpu.txt), and the run raises an error
+#     at its start without them. Each velocity differs from float64's by about 1e-6 of
+#     the largest velocity, which in free flight acts like a change of about 1e-6 to
+#     1e-5 m/s in the air speed. Measured on this example with USE_ARRAYS on, on an RTX
+#     5070 Ti: about 1.3 to 1.4 times faster with the 2 flap wake, and more with longer
+#     wakes (3.7 times with a 6 flap wake).
+KERNEL_PRECISION = "float64"
+
 # Define whether to run the solver on its array path (run's use_arrays). The array path
 # computes each time step's geometry, loads, wake, and springs as arrays rather than
 # from the Airplane, Wing, and Panel objects, and gives the same results to round off
 # (in free flight, a flapping run's own sensitivity can grow that, as any change of one
 # unit in the last place would). On this example it runs about 1.8 to 1.9 times faster
 # than the default (False) and holds several times less memory per time step. Every
-# object is still available after the run: each time step's is built from the arrays
-# the first time it is read.
+# object is still available after the run: each time step's is built from the arrays the
+# first time it is read.
 USE_ARRAYS = False
 
 # Define whether to save each run. A run is saved right after the simulation, before any
@@ -602,6 +615,20 @@ example_flap_drives = [
     )
 ]
 
+# Define the Approximations: the chosen APPROXIMATIONS preset, with the chosen
+# KERNEL_PRECISION.
+approximations_preset = {
+    "exact": ps.approximations.Approximations(),
+    "fast": ps.approximations.Approximations.fast(),
+    "coarse": ps.approximations.Approximations.fast_coarse(),
+}[APPROXIMATIONS]
+example_approximations = ps.approximations.Approximations(
+    adaptive_relaxation=approximations_preset.adaptive_relaxation,
+    coupling_relative_tolerance=approximations_preset.coupling_relative_tolerance,
+    reuse_final_trial=approximations_preset.reuse_final_trial,
+    kernel_precision=KERNEL_PRECISION,
+)
+
 # Define the problem. It is a FreeFlightAeroelasticUnsteadyProblem that also takes the
 # FlapDrives. The FlapDrives and the torsional springs advance once per time step from
 # the previous time step's loads, and the rigid body is then iterated to agreement with
@@ -618,11 +645,7 @@ example_problem = ps.free_flight_flap_driven_aeroelastic_unsteady_problem.FreeFl
     flap_drives=example_flap_drives,
     external_loads_fn=None,
     step_discards=5,
-    approximations={
-        "exact": None,
-        "fast": ps.approximations.Approximations.fast(),
-        "coarse": ps.approximations.Approximations.fast_coarse(),
-    }[APPROXIMATIONS],
+    approximations=example_approximations,
 )
 
 example_solver = ps.free_flight_aeroelastic_unsteady_ring_vortex_lattice_method.FreeFlightAeroelasticUnsteadyRingVortexLatticeMethodSolver(
@@ -764,6 +787,7 @@ if SAVE_RESULTS:
         "max_wake_rows": MAX_WAKE_ROWS,
         "use_arrays": USE_ARRAYS,
         "approximations": APPROXIMATIONS,
+        "kernel_precision": KERNEL_PRECISION,
         "mass_kg": ROBOT_MASS,
         "I_BP1_CgP1_kg_m2": [list(row) for row in I_BP1_CgP1],
         "wing_density_kg_per_m2": example_problem.wing_density,

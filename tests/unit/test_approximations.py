@@ -23,6 +23,7 @@ class TestApproximations(unittest.TestCase):
         self.assertFalse(default.adaptive_relaxation)
         self.assertEqual(default.coupling_relative_tolerance, 1e-6)
         self.assertFalse(default.reuse_final_trial)
+        self.assertEqual(default.kernel_precision, "float64")
         self.assertFalse(default.any_enabled)
         self.assertEqual(default.describe(), "none")
 
@@ -77,6 +78,41 @@ class TestApproximations(unittest.TestCase):
         reuse = approximations.Approximations(reuse_final_trial=True)
         self.assertTrue(reuse.any_enabled)
         self.assertEqual(reuse.describe(), "reuse_final_trial")
+        mixed = approximations.Approximations(kernel_precision="mixed")
+        self.assertTrue(mixed.any_enabled)
+        self.assertEqual(mixed.describe(), "kernel_precision=mixed")
+        self.assertFalse(
+            approximations.Approximations(kernel_precision="float64").any_enabled
+        )
+
+    def test_fast_and_fast_coarse_leave_the_kernels_on_the_cpu(self) -> None:
+        """Test that fast() and fast_coarse() keep kernel_precision at "float64", since
+        they can't assume a GPU."""
+        self.assertEqual(
+            approximations.Approximations.fast().kernel_precision, "float64"
+        )
+        self.assertEqual(
+            approximations.Approximations.fast_coarse().kernel_precision, "float64"
+        )
+
+    def test_kernel_precision_validation(self) -> None:
+        """Test that kernel_precision must be a str, and one of "float64" and
+        "mixed"."""
+        bad_type: Any = 64
+        with self.assertRaises(TypeError):
+            approximations.Approximations(kernel_precision=bad_type)
+        for value in ("float32", "Mixed", "", "fp64"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "kernel_precision"):
+                    approximations.Approximations(kernel_precision=value)
+        for value in ("float64", "mixed"):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    approximations.Approximations(
+                        kernel_precision=value
+                    ).kernel_precision,
+                    value,
+                )
 
     def test_adaptive_relaxation_validation(self) -> None:
         """Test that adaptive_relaxation must be a bool-like, and that a numpy bool is
@@ -123,6 +159,8 @@ class TestApproximations(unittest.TestCase):
             fast.coupling_relative_tolerance = 1e-6
         with self.assertRaises(AttributeError):
             fast.reuse_final_trial = False
+        with self.assertRaises(AttributeError):
+            fast.kernel_precision = "mixed"
 
     def test_slots(self) -> None:
         """Test that Approximations has no __dict__ and rejects new attributes."""
@@ -276,6 +314,14 @@ class TestFreeFlightProblemApproximationsParameter(unittest.TestCase):
             exact_digest,
             _serialization.hash_object(
                 self._make_problem(approximations.Approximations.fast())
+            ),
+        )
+        self.assertNotEqual(
+            exact_digest,
+            _serialization.hash_object(
+                self._make_problem(
+                    approximations.Approximations(kernel_precision="mixed")
+                )
             ),
         )
 

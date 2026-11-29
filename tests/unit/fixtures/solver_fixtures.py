@@ -110,6 +110,7 @@ def make_coupled_unsteady_ring_solver_fixture() -> (
 
 def make_free_flight_unsteady_ring_solver_fixture(
     extra_xml: dict[str, str] | None = None,
+    approximations: ps.approximations.Approximations | None = None,
 ) -> FreeFlightUnsteadyRingVortexLatticeMethodSolver:
     """This method makes a fixture that is a
     FreeFlightUnsteadyRingVortexLatticeMethodSolver for general testing.
@@ -117,12 +118,14 @@ def make_free_flight_unsteady_ring_solver_fixture(
     :param extra_xml: dict or None A dict mapping injection point names to XML fragment
         strings to inject into the FreeFlightUnsteadyProblem's generated MuJoCo XML. If
         None, no extra XML is injected. The default is None.
+    :param approximations: Approximations or None The FreeFlightUnsteadyProblem's
+        Approximations. If None, every approximation is off. The default is None.
     :return solver: FreeFlightUnsteadyRingVortexLatticeMethodSolver This is the
         FreeFlightUnsteadyRingVortexLatticeMethodSolver fixture.
     """
     free_flight_unsteady_problem = (
         problem_fixtures.make_basic_free_flight_unsteady_problem_fixture(
-            extra_xml=extra_xml
+            extra_xml=extra_xml, approximations=approximations
         )
     )
 

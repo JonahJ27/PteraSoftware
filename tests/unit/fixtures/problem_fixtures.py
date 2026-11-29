@@ -282,6 +282,7 @@ def make_basic_free_flight_unsteady_problem_fixture(
     ) = None,
     mujoco_assets: dict[str, bytes] | None = None,
     extra_xml: dict[str, str] | None = None,
+    approximations: ps.approximations.Approximations | None = None,
 ) -> ps.problems.FreeFlightUnsteadyProblem:
     """This method makes a fixture that is a FreeFlightUnsteadyProblem for general
     testing.
@@ -298,6 +299,8 @@ def make_basic_free_flight_unsteady_problem_fixture(
     :param extra_xml: dict or None A dict mapping injection point names to XML fragment
         strings to inject into the generated MuJoCo XML. If None, no extra XML is
         injected. The default is None.
+    :param approximations: Approximations or None The problem's Approximations. If None,
+        every approximation is off. The default is None.
     :return basic_free_flight_unsteady_problem_fixture: FreeFlightUnsteadyProblem This
         is the FreeFlightUnsteadyProblem configured for general testing.
     """
@@ -372,6 +375,7 @@ def make_basic_free_flight_unsteady_problem_fixture(
         external_loads_fn=external_loads_fn,
         mujoco_assets=mujoco_assets,
         extra_xml=extra_xml,
+        approximations=approximations,
     )
 
     return basic_free_flight_unsteady_problem_fixture

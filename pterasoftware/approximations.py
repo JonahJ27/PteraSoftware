@@ -57,6 +57,11 @@ _FAST_COARSE_COUPLING_RELATIVE_TOLERANCE = 1e-4
 # 0.25%, and 0.0066% for a 1e-12 m/s change in the air speed). On top of the other
 # options it saves another 3% to 8%.
 
+# The values kernel_precision accepts: "float64", the CPU kernels (exact, the default),
+# and "mixed", the GPU's mixed precision ring vortex kernel (see
+# _gpu_kernels.collapsed_velocities_from_ring_vortices_mixed).
+_KERNEL_PRECISIONS = ("float64", "mixed")
+
 
 class Approximations:
     """A class used to contain the opt in approximations of a free flight problem.
@@ -68,16 +73,17 @@ class Approximations:
     fast_coarse() returns a coarser set that is faster but can exceed it, for runs where
     speed matters more than matching the exact run closely.
 
-    Every option acts only on the strong coupling between the aerodynamics and the rigid
-    body dynamics in free flight (see docs/STRONG_COUPLING.md). Each free flight time
-    step iterates until the body state and the aerodynamic loads agree within a
-    tolerance. These options change how that iteration starts, when it stops, and
-    whether the next time step solves again at the accepted state, not the equations it
-    solves, so the converged answer of each step is the same fixed point within the
-    tolerance. Free flight without attitude control is chaotic, so any change to the
-    path of the iteration grows over a run. The acceptance rule for every option is
-    therefore that free flight drifts less than a 1e-12 m/s change in the air speed
-    already makes it drift, and that no step reaches the sub-iteration cap (k_max).
+    Every option but kernel_precision acts only on the strong coupling between the
+    aerodynamics and the rigid body dynamics in free flight (see
+    docs/STRONG_COUPLING.md). Each free flight time step iterates until the body state
+    and the aerodynamic loads agree within a tolerance. These options change how that
+    iteration starts, when it stops, and whether the next time step solves again at the
+    accepted state, not the equations it solves, so the converged answer of each step is
+    the same fixed point within the tolerance. Free flight without attitude control is
+    chaotic, so any change to the path of the iteration grows over a run. The acceptance
+    rule for every option is therefore that free flight drifts less than a 1e-12 m/s
+    change in the air speed already makes it drift, and that no step reaches the sub-
+    iteration cap (k_max).
 
     **The options, and what was measured for them:**
 
@@ -113,12 +119,31 @@ class Approximations:
     per Panel loads from the final trial, skipping the influence coefficients, the
     linear solve, and the load calculation. A time step whose coupling reached k_max is
     solved as usual. Alone, it made the free flight time steps 5% to 8% faster.
+
+    kernel_precision: "float64" (the default) computes every ring vortex's induced
+    velocity on the CPU in float64. "mixed" computes the collapsed ring vortex
+    velocities (the wake's influence on the Wings, the loads' velocities, and the free
+    wake's convection) on an NVIDIA GPU, in float32 except the point and leg pairs
+    within the near distance of a leg, which stay float64 (see
+    _gpu_kernels.near_distance: float64 where float32's estimated relative error, its
+    unit roundoff times the coordinates' extent over the distance to the leg, exceeds
+    1e-5, which is within about 1 cm of a leg on the FAAV). It needs CuPy and a CUDA GPU
+    (pip install -r requirements_gpu.txt), and a run raises an error at its start if
+    they are missing. Unlike the other options, it changes the equations' evaluation,
+    not the coupling's path: each kernel call's velocities differ from float64's by
+    about 1e-6 of the call's peak velocity (at most about 5e-6), and in ensembles of
+    free flights its effect on the forces was within the noise of a 1e-6 m/s change in
+    the air speed (experimental/float32_study/RESULTS.md). On the FAAV flap driven free
+    flight example it made the run about 1.3 to 1.4 times faster on an RTX 5070 Ti (more
+    with longer wakes: 3.7 times with a 6 flap wake). fast() and fast_coarse() leave it
+    at "float64", since they can't assume a GPU.
     """
 
     __slots__ = (
         "_adaptive_relaxation",
         "_coupling_relative_tolerance",
         "_reuse_final_trial",
+        "_kernel_precision",
     )
 
     def __init__(
@@ -126,6 +151,7 @@ class Approximations:
         adaptive_relaxation: bool | np.bool = False,
         coupling_relative_tolerance: float | int = _EXACT_COUPLING_RELATIVE_TOLERANCE,
         reuse_final_trial: bool | np.bool = False,
+        kernel_precision: str = "float64",
     ) -> None:
         """The initialization method.
 
@@ -143,6 +169,9 @@ class Approximations:
             coupling trial, when that coupling converged, instead of solving for them
             again. See the class docstring. It can be a bool or a numpy bool and will be
             converted internally to a bool. The default is False.
+        :param kernel_precision: The ring vortex kernels' precision: "float64" for the
+            CPU kernels, or "mixed" for the GPU's mixed precision kernel. See the class
+            docstring. It must be a str. The default is "float64".
         :return: None
         """
         self._adaptive_relaxation = _parameter_validation.boolLike_return_bool(
@@ -161,6 +190,15 @@ class Approximations:
         self._reuse_final_trial = _parameter_validation.boolLike_return_bool(
             reuse_final_trial, "reuse_final_trial"
         )
+        kernel_precision = _parameter_validation.str_return_str(
+            kernel_precision, "kernel_precision"
+        )
+        if kernel_precision not in _KERNEL_PRECISIONS:
+            raise ValueError(
+                'kernel_precision must be "float64" or "mixed", got '
+                f'"{kernel_precision}".'
+            )
+        self._kernel_precision = kernel_precision
 
     @classmethod
     def fast(cls) -> Approximations:
@@ -209,6 +247,10 @@ class Approximations:
     def reuse_final_trial(self) -> bool:
         return self._reuse_final_trial
 
+    @property
+    def kernel_precision(self) -> str:
+        return self._kernel_precision
+
     # --- Derived (Mutable): read only properties, computed on every access ---
     @property
     def any_enabled(self) -> bool:
@@ -220,6 +262,7 @@ class Approximations:
             self._adaptive_relaxation
             or self._coupling_relative_tolerance != _EXACT_COUPLING_RELATIVE_TOLERANCE
             or self._reuse_final_trial
+            or self._kernel_precision != "float64"
         )
 
     def describe(self) -> str:
@@ -237,4 +280,6 @@ class Approximations:
             )
         if self._reuse_final_trial:
             enabled.append("reuse_final_trial")
+        if self._kernel_precision != "float64":
+            enabled.append(f"kernel_precision={self._kernel_precision}")
         return ", ".join(enabled) if enabled else "none"

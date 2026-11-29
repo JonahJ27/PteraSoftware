@@ -16,6 +16,8 @@ from . import (
     _aerodynamics_functions,
     _core,
     _functions,
+    _gpu,
+    _gpu_kernels,
     _loads_arrays,
     _logging,
     _mesh_arrays,
@@ -164,6 +166,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
         "_last_step_geometry_build",
         "_wing_wing_influence_cache",
         "_lu_factors",
+        "_mixed_precision_kernels",
         "_layout_plan",
         "_step_geometries",
         "_current_step_loads",
@@ -344,6 +347,13 @@ class UnsteadyRingVortexLatticeMethodSolver:
         # same time step refine from it (see _calculate_vortex_strengths). Run scoped:
         # None at the start and end of a run.
         self._lu_factors: tuple[int, tuple[np.ndarray, np.ndarray]] | None = None
+
+        # Changed for speed: whether this run computes the collapsed ring vortex
+        # velocities with the GPU's mixed precision kernel instead of the CPU's float64
+        # one (a free flight problem's Approximations.kernel_precision, see
+        # _collapsed_velocities_from_ring_vortices). Run scoped: False at the start and
+        # end of a run, so calls after a run use the CPU kernel.
+        self._mixed_precision_kernels = False
 
         # The array path's step geometries, keyed by time step. Only the most recent
         # three are kept (the previous, current, and next time steps'), since a time
@@ -713,6 +723,25 @@ class UnsteadyRingVortexLatticeMethodSolver:
         self._last_step_geometry_build = None
         self._lu_factors = None
 
+        # Choose the ring vortex kernels for this run. Only the free flight problems
+        # have Approximations, so every other problem uses the CPU kernels. Asking for
+        # the GPU's libraries here, rather than at the first kernel call, makes a
+        # missing library or GPU fail at once with a clear error.
+        if isinstance(
+            self.unsteady_problem,
+            (
+                problems.FreeFlightUnsteadyProblem,
+                problems.FreeFlightAeroelasticUnsteadyProblem,
+            ),
+        ):
+            self._mixed_precision_kernels = (
+                self.unsteady_problem.approximations.kernel_precision == "mixed"
+            )
+        else:
+            self._mixed_precision_kernels = False
+        if self._mixed_precision_kernels:
+            _gpu.require()
+
         # Set up the array path: reject what it doesn't support yet, then build its per
         # run plans.
         if self._use_arrays:
@@ -885,6 +914,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
         self._last_step_geometry_build = None
         self._wing_wing_influence_cache = None
         self._lu_factors = None
+        self._mixed_precision_kernels = False
         self._layout_plan = None
         self._step_geometries = None
         self._current_step_loads = None
@@ -1978,6 +2008,77 @@ class UnsteadyRingVortexLatticeMethodSolver:
             + currentStackApparentInfluences__E
         )
 
+    def _collapsed_velocities_from_ring_vortices(
+        self,
+        stackP_GP1_CgP1: np.ndarray,
+        stackBrrvp_GP1_CgP1: np.ndarray,
+        stackFrrvp_GP1_CgP1: np.ndarray,
+        stackFlrvp_GP1_CgP1: np.ndarray,
+        stackBlrvp_GP1_CgP1: np.ndarray,
+        strengths: np.ndarray,
+        r_c0s: np.ndarray,
+        singularity_counts: np.ndarray,
+        ages: np.ndarray | None = None,
+        nu: float = 0.0,
+    ) -> np.ndarray:
+        """Finds the cumulative induced velocity of a group of ring vortices at a group
+        of points, with this run's kernel.
+
+        It replaces the solver's direct calls to
+        _aerodynamics_functions.collapsed_velocities_from_ring_vortices (the wake on
+        Wing influences, the solution velocity, and through it the loads' velocities and
+        the free wake's convection), which now all call this method. It exists so that
+        one switch, set at the start of each run, chooses between the CPU's float64
+        kernel and the GPU's mixed precision kernel for every one of those calls. With
+        the CPU kernel, which every run uses unless a free flight problem's
+        Approximations asks for kernel_precision="mixed", the results are bit for bit
+        those of the direct calls.
+
+        The parameters and the return value are those of
+        _aerodynamics_functions.collapsed_velocities_from_ring_vortices.
+
+        :param stackP_GP1_CgP1: A (N,3) ndarray of floats representing the positions of
+            N points (in the first Airplane's geometry axes, relative to the first
+            Airplane's CG). The units are in meters.
+        :param stackBrrvp_GP1_CgP1: A (M,3) ndarray of floats representing the positions
+            of M ring vortices' back right vertices (in the first Airplane's geometry
+            axes, relative to the first Airplane's CG). The units are in meters.
+        :param stackFrrvp_GP1_CgP1: The same for their front right vertices.
+        :param stackFlrvp_GP1_CgP1: The same for their front left vertices.
+        :param stackBlrvp_GP1_CgP1: The same for their back left vertices.
+        :param strengths: A (M,) ndarray of floats representing the strengths of the M
+            ring vortices. The units are in meters squared per second.
+        :param r_c0s: A (M,4) ndarray of floats representing the initial core radii of
+            the M ring vortices' legs. The units are in meters.
+        :param singularity_counts: A (3,) ndarray of int64 representing the cumulative
+            counts of singularity events. Counts are incremented in place.
+        :param ages: None for bound ring vortices, or a (M,) ndarray of floats
+            representing the wake ring vortices' ages. The units are in seconds. The
+            default is None.
+        :param nu: The kinematic viscosity of the fluid. The units are in meters squared
+            per second. The default is 0.0.
+        :return: A (N,3) ndarray of floats for the cumulative induced velocity at each
+            of the N points (in the first Airplane's geometry axes, observed from the
+            Earth frame). The units are in meters per second.
+        """
+        kernel = (
+            _gpu_kernels.collapsed_velocities_from_ring_vortices_mixed
+            if self._mixed_precision_kernels
+            else _aerodynamics_functions.collapsed_velocities_from_ring_vortices
+        )
+        return kernel(
+            stackP_GP1_CgP1=stackP_GP1_CgP1,
+            stackBrrvp_GP1_CgP1=stackBrrvp_GP1_CgP1,
+            stackFrrvp_GP1_CgP1=stackFrrvp_GP1_CgP1,
+            stackFlrvp_GP1_CgP1=stackFlrvp_GP1_CgP1,
+            stackBlrvp_GP1_CgP1=stackBlrvp_GP1_CgP1,
+            strengths=strengths,
+            r_c0s=r_c0s,
+            singularity_counts=singularity_counts,
+            ages=ages,
+            nu=nu,
+        )
+
     def _calculate_wake_wing_influences(self) -> None:
         """Finds the 1D ndarray of the wake Wing influence coefficients (observed from
         the Earth frame) at the current time step.
@@ -1997,19 +2098,17 @@ class UnsteadyRingVortexLatticeMethodSolver:
             # the Earth frame) induced by the wake ring vortices at each Panel's
             # collocation point.
             singularity_counts = np.zeros(3, dtype=np.int64)
-            currentStackWakeV_GP1_E = (
-                _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
-                    stackP_GP1_CgP1=self.stackCpp_GP1_CgP1,
-                    stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
-                    stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
-                    stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
-                    stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
-                    strengths=self._current_wake_vortex_strengths,
-                    r_c0s=self._current_wake_r_c0s,
-                    singularity_counts=singularity_counts,
-                    ages=self._current_wake_vortex_ages,
-                    nu=self.current_operating_point.nu,
-                )
+            currentStackWakeV_GP1_E = self._collapsed_velocities_from_ring_vortices(
+                stackP_GP1_CgP1=self.stackCpp_GP1_CgP1,
+                stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
+                stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
+                stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
+                stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
+                strengths=self._current_wake_vortex_strengths,
+                r_c0s=self._current_wake_r_c0s,
+                singularity_counts=singularity_counts,
+                ages=self._current_wake_vortex_ages,
+                nu=self.current_operating_point.nu,
             )
 
             # Add the image contribution if an image surface is defined.
@@ -2023,7 +2122,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
                     is_position=True,
                 )
                 currentStackImageWakeV_GP1_E = (
-                    _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
+                    self._collapsed_velocities_from_ring_vortices(
                         stackP_GP1_CgP1=stackReflectedCpp_GP1_CgP1,
                         stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
                         stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
@@ -2246,33 +2345,29 @@ class UnsteadyRingVortexLatticeMethodSolver:
         if wake_singularity_counts is None:
             wake_singularity_counts = np.zeros(3, dtype=np.int64)
 
-        stackBoundRingVInd_GP1_E = (
-            _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
-                stackP_GP1_CgP1=stackP_GP1_CgP1,
-                stackBrrvp_GP1_CgP1=self.stackBrbrvp_GP1_CgP1,
-                stackFrrvp_GP1_CgP1=self.stackFrbrvp_GP1_CgP1,
-                stackFlrvp_GP1_CgP1=self.stackFlbrvp_GP1_CgP1,
-                stackBlrvp_GP1_CgP1=self.stackBlbrvp_GP1_CgP1,
-                strengths=self._current_bound_vortex_strengths,
-                r_c0s=self._current_bound_r_c0s,
-                singularity_counts=bound_singularity_counts,
-                ages=None,
-                nu=self.current_operating_point.nu,
-            )
+        stackBoundRingVInd_GP1_E = self._collapsed_velocities_from_ring_vortices(
+            stackP_GP1_CgP1=stackP_GP1_CgP1,
+            stackBrrvp_GP1_CgP1=self.stackBrbrvp_GP1_CgP1,
+            stackFrrvp_GP1_CgP1=self.stackFrbrvp_GP1_CgP1,
+            stackFlrvp_GP1_CgP1=self.stackFlbrvp_GP1_CgP1,
+            stackBlrvp_GP1_CgP1=self.stackBlbrvp_GP1_CgP1,
+            strengths=self._current_bound_vortex_strengths,
+            r_c0s=self._current_bound_r_c0s,
+            singularity_counts=bound_singularity_counts,
+            ages=None,
+            nu=self.current_operating_point.nu,
         )
-        stackWakeRingVInd_GP1_E = (
-            _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
-                stackP_GP1_CgP1=stackP_GP1_CgP1,
-                stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
-                stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
-                stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
-                stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
-                strengths=self._current_wake_vortex_strengths,
-                r_c0s=self._current_wake_r_c0s,
-                singularity_counts=wake_singularity_counts,
-                ages=self._current_wake_vortex_ages,
-                nu=self.current_operating_point.nu,
-            )
+        stackWakeRingVInd_GP1_E = self._collapsed_velocities_from_ring_vortices(
+            stackP_GP1_CgP1=stackP_GP1_CgP1,
+            stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
+            stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
+            stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
+            stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
+            strengths=self._current_wake_vortex_strengths,
+            r_c0s=self._current_wake_r_c0s,
+            singularity_counts=wake_singularity_counts,
+            ages=self._current_wake_vortex_ages,
+            nu=self.current_operating_point.nu,
         )
 
         # Add the image contributions if an image surface is defined.
@@ -2286,7 +2381,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
                 is_position=True,
             )
             stackImageBoundRingVInd_GP1_E = (
-                _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
+                self._collapsed_velocities_from_ring_vortices(
                     stackP_GP1_CgP1=stackReflectedP_GP1_CgP1,
                     stackBrrvp_GP1_CgP1=self.stackBrbrvp_GP1_CgP1,
                     stackFrrvp_GP1_CgP1=self.stackFrbrvp_GP1_CgP1,
@@ -2305,7 +2400,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
                 is_position=False,
             )
             stackImageWakeRingVInd_GP1_E = (
-                _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
+                self._collapsed_velocities_from_ring_vortices(
                     stackP_GP1_CgP1=stackReflectedP_GP1_CgP1,
                     stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
                     stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
@@ -3401,19 +3496,17 @@ class UnsteadyRingVortexLatticeMethodSolver:
         if self._current_step < 1:
             return np.zeros((self.num_panels, 3), dtype=float)
 
-        stackWakeVInd_GP1__E = (
-            _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
-                stackP_GP1_CgP1=self.stackCpp_GP1_CgP1,
-                stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
-                stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
-                stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
-                stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
-                strengths=self._current_wake_vortex_strengths,
-                r_c0s=self._current_wake_r_c0s,
-                singularity_counts=singularity_counts,
-                ages=self._current_wake_vortex_ages,
-                nu=self.current_operating_point.nu,
-            )
+        stackWakeVInd_GP1__E = self._collapsed_velocities_from_ring_vortices(
+            stackP_GP1_CgP1=self.stackCpp_GP1_CgP1,
+            stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
+            stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
+            stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
+            stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
+            strengths=self._current_wake_vortex_strengths,
+            r_c0s=self._current_wake_r_c0s,
+            singularity_counts=singularity_counts,
+            ages=self._current_wake_vortex_ages,
+            nu=self.current_operating_point.nu,
         )
 
         # Add the image contribution if an image surface is defined.
@@ -3426,19 +3519,17 @@ class UnsteadyRingVortexLatticeMethodSolver:
                 self.stackCpp_GP1_CgP1,
                 is_position=True,
             )
-            stackImageWakeVInd_GP1__E = (
-                _aerodynamics_functions.collapsed_velocities_from_ring_vortices(
-                    stackP_GP1_CgP1=stackReflectedCpp_GP1_CgP1,
-                    stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
-                    stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
-                    stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
-                    stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
-                    strengths=self._current_wake_vortex_strengths,
-                    r_c0s=self._current_wake_r_c0s,
-                    singularity_counts=singularity_counts,
-                    ages=self._current_wake_vortex_ages,
-                    nu=self.current_operating_point.nu,
-                )
+            stackImageWakeVInd_GP1__E = self._collapsed_velocities_from_ring_vortices(
+                stackP_GP1_CgP1=stackReflectedCpp_GP1_CgP1,
+                stackBrrvp_GP1_CgP1=self._currentStackBrwrvp_GP1_CgP1,
+                stackFrrvp_GP1_CgP1=self._currentStackFrwrvp_GP1_CgP1,
+                stackFlrvp_GP1_CgP1=self._currentStackFlwrvp_GP1_CgP1,
+                stackBlrvp_GP1_CgP1=self._currentStackBlwrvp_GP1_CgP1,
+                strengths=self._current_wake_vortex_strengths,
+                r_c0s=self._current_wake_r_c0s,
+                singularity_counts=singularity_counts,
+                ages=self._current_wake_vortex_ages,
+                nu=self.current_operating_point.nu,
             )
             stackWakeVInd_GP1__E += _transformations.apply_T_to_vectors(
                 surfaceReflect_T_act_GP1_CgP1,

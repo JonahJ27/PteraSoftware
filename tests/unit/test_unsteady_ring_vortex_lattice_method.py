@@ -10,7 +10,7 @@ import scipy.linalg
 import pterasoftware as ps
 
 # noinspection PyProtectedMember
-from pterasoftware import _aerodynamics_functions, _mesh_arrays
+from pterasoftware import _aerodynamics_functions, _gpu, _gpu_kernels, _mesh_arrays
 from tests.unit.fixtures import (
     airplane_movement_fixtures,
     flap_drive_fixtures,
@@ -1040,6 +1040,149 @@ class TestUnsteadyRingVortexLatticeMethodSolverWingWingInfluenceCache(
         influences = self._calculate()
         with self.assertRaises(ValueError):
             influences[0, 0] = 1.0
+
+
+class TestUnsteadyRingVortexLatticeMethodSolverKernelChoice(unittest.TestCase):
+    """This is a class with functions to test how a run chooses its collapsed ring
+    vortex kernel: the CPU's float64 kernel unless a free flight problem's
+    Approximations asks for kernel_precision="mixed"."""
+
+    def _count_mixed_calls(self) -> tuple[list[int], Any]:
+        """Returns a call counter and a stand in for the mixed precision kernel that
+        counts its calls and returns the CPU kernel's result, so these tests run without
+        a GPU.
+
+        :return: A one element list holding the call count, and the stand in.
+        """
+        calls = [0]
+        cpu = _aerodynamics_functions.collapsed_velocities_from_ring_vortices
+
+        def stand_in(**kwargs: Any) -> np.ndarray:
+            calls[0] += 1
+            kwargs.pop("tolerance", None)
+            return cpu(**kwargs)
+
+        return calls, stand_in
+
+    def test_plain_problem_uses_the_cpu_kernel(self) -> None:
+        """Test that a run of a problem without Approximations never calls the mixed
+        precision kernel or asks for the GPU."""
+        solver = solver_fixtures.make_unsteady_ring_solver_fixture()
+        calls, stand_in = self._count_mixed_calls()
+        with (
+            patch.object(
+                _gpu_kernels, "collapsed_velocities_from_ring_vortices_mixed", stand_in
+            ),
+            patch.object(_gpu, "require", side_effect=AssertionError("GPU asked for")),
+        ):
+            solver.run(prescribed_wake=False, show_progress=False)
+        self.assertEqual(calls[0], 0)
+        self.assertFalse(solver._mixed_precision_kernels)
+
+    def test_free_flight_default_uses_the_cpu_kernel(self) -> None:
+        """Test that a free flight run with the default Approximations never calls the
+        mixed precision kernel."""
+        solver = solver_fixtures.make_free_flight_unsteady_ring_solver_fixture()
+        calls, stand_in = self._count_mixed_calls()
+        with patch.object(
+            _gpu_kernels, "collapsed_velocities_from_ring_vortices_mixed", stand_in
+        ):
+            solver.run(prescribed_wake=False, show_progress=False)
+        self.assertEqual(calls[0], 0)
+
+    def test_mixed_sends_every_collapsed_call_to_the_gpu_kernel(self) -> None:
+        """Test that a free flight run with kernel_precision="mixed" asks for the GPU at
+        its start, sends every collapsed ring vortex call to the mixed precision kernel
+        (and none to the CPU kernel), on both paths, and that the switch is off again
+        after the run."""
+        for use_arrays in (False, True):
+            with self.subTest(use_arrays=use_arrays):
+                solver = solver_fixtures.make_free_flight_unsteady_ring_solver_fixture(
+                    approximations=ps.approximations.Approximations(
+                        kernel_precision="mixed"
+                    )
+                )
+                calls, stand_in = self._count_mixed_calls()
+                cpu_calls = [0]
+                cpu = _aerodynamics_functions.collapsed_velocities_from_ring_vortices
+
+                def counted_cpu(*args: Any, **kwargs: Any) -> np.ndarray:
+                    cpu_calls[0] += 1
+                    return cpu(*args, **kwargs)
+
+                with (
+                    patch.object(
+                        _gpu_kernels,
+                        "collapsed_velocities_from_ring_vortices_mixed",
+                        stand_in,
+                    ),
+                    patch.object(_gpu, "require") as require,
+                ):
+                    # The stand in calls the CPU kernel through its saved reference, so
+                    # only direct CPU calls reach this counter.
+                    with patch.object(
+                        _aerodynamics_functions,
+                        "collapsed_velocities_from_ring_vortices",
+                        counted_cpu,
+                    ):
+                        solver.run(
+                            prescribed_wake=False,
+                            show_progress=False,
+                            use_arrays=use_arrays,
+                        )
+                require.assert_called_once_with()
+                self.assertGreater(calls[0], 0)
+                self.assertEqual(cpu_calls[0], 0)
+                self.assertFalse(solver._mixed_precision_kernels)
+
+    def test_mixed_without_a_gpu_raises_at_the_start_of_the_run(self) -> None:
+        """Test that kernel_precision="mixed" without the GPU libraries raises their
+        ImportError when the run starts, before any time step is solved."""
+        solver = solver_fixtures.make_free_flight_unsteady_ring_solver_fixture(
+            approximations=ps.approximations.Approximations(kernel_precision="mixed")
+        )
+        with (
+            patch.object(
+                _gpu,
+                "require",
+                side_effect=ImportError("pip install -r requirements_gpu.txt"),
+            ),
+            patch.object(
+                type(solver), "_evaluate_step_aerodynamics", autospec=True
+            ) as evaluate,
+        ):
+            with self.assertRaisesRegex(ImportError, "requirements_gpu"):
+                solver.run(prescribed_wake=False, show_progress=False)
+        evaluate.assert_not_called()
+
+    def test_dispatch_passes_every_argument_through(self) -> None:
+        """Test that the dispatch method passes its arguments to the chosen kernel
+        unchanged, for each choice."""
+        solver = solver_fixtures.make_unsteady_ring_solver_fixture()
+        arguments: dict[str, Any] = {
+            "stackP_GP1_CgP1": np.zeros((2, 3)),
+            "stackBrrvp_GP1_CgP1": np.ones((1, 3)),
+            "stackFrrvp_GP1_CgP1": 2.0 * np.ones((1, 3)),
+            "stackFlrvp_GP1_CgP1": 3.0 * np.ones((1, 3)),
+            "stackBlrvp_GP1_CgP1": 4.0 * np.ones((1, 3)),
+            "strengths": np.ones(1),
+            "r_c0s": np.zeros((1, 4)),
+            "singularity_counts": np.zeros(3, dtype=np.int64),
+            "ages": np.ones(1),
+            "nu": 1.5e-5,
+        }
+        for mixed, name, module in (
+            (False, "collapsed_velocities_from_ring_vortices", _aerodynamics_functions),
+            (True, "collapsed_velocities_from_ring_vortices_mixed", _gpu_kernels),
+        ):
+            with self.subTest(mixed=mixed):
+                solver._mixed_precision_kernels = mixed
+                with patch.object(module, name, return_value="result") as kernel:
+                    self.assertEqual(
+                        solver._collapsed_velocities_from_ring_vortices(**arguments),
+                        "result",
+                    )
+                kernel.assert_called_once_with(**arguments)
 
 
 class TestLuReuseMatchesNpLinalgSolve(unittest.TestCase):

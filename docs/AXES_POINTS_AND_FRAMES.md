@@ -56,6 +56,8 @@ Some variables hold only one scalar component of a vector-valued quantity, or a 
 
 Some variables hold collections of a vector-valued quantity, which three camelCase prefixes denote. The stack prefix denotes an ndarray whose rows each hold one instance of the named quantity (e.g., `stackSlep_GP1_CgP1` holds one strip leading edge point per row). The grid prefix denotes an ndarray whose instances are arranged over two leading dimensions instead of one (e.g., `gridInterpolatedPoints_A_a` holds an (M, N, 3) arrangement of interpolated points). The list prefix denotes a Python list whose elements each hold one instance of the named quantity or collection (e.g., `listStackBrwrvp_GP1_CgP1` holds one stack per time step). The list prefix is a broad collection marker that does not encode nesting depth: a variable with multiple list levels still takes a single list prefix, with its indexing documented where it is defined (e.g., `listDeformationAnglesYRad_Wcsp_to_Wcs_ixyz` is indexed first by `Wing` and then by entry).
 
+A fourth prefix, rows, denotes an ndarray that stores a collection one component per row instead of one instance per row (component-major), which the GPU kernels read faster: row 0 holds every instance's x component, row 1 every y component, and row 2 every z component (e.g., `rowsP_GP1_CgP1` is a (3, N) array of N points). A rows array can also hold all four corner points of each of M ring vortices. Its point ID is then the ring vortex point ID without a corner (`Rvp`, or `Brvp` and `Wrvp` for bound and wake ring vortices), and its 12 rows are the x components of the back right, front right, front left, and back left points, then their y components, then their z components (e.g., `rowsRvp_GP1_CgP1` is a (12, M) array). The rows prefix is used for the arrays the GPU kernels read (`pterasoftware/_gpu_kernels.py` and its CUDA sources), where each one's layout is documented where it is defined.
+
 When a variable holds the position of a named point, its camelCase portion is the point's ID with the capitalization given in the list below, even though this makes an unprefixed variable name start with a capital letter (e.g., `Cg_GP1_CgP1` and `Slep_GP1_CgP1`). Collection prefixes and descriptive qualifiers (words like this, new, or last) keep their normal lowercase camelCase start, with the point ID capitalized inside (e.g., `thisCg_GP1_CgP1` and `stackSlep_GP1_CgP1`).
 
 The standard abbreviations and names are given below for reference. See the section for a particular axis system, point, or frame for examples of the correct IDs and names in various contexts.
@@ -84,6 +86,7 @@ The standard abbreviations and names are given below for reference. See the sect
 * Lp: leading point
 * Lpp: leading point parent
 * Slep: strip leading edge point
+* Ro: rounding origin
 * ...pp...: panel point
     * Fr...: front right
     * Fo...: forward outer
@@ -113,6 +116,7 @@ The standard abbreviations and names are given below for reference. See the sect
     * ...b...: bound
     * ...w...: wake
     * ...r[m]c[n]: (m, n)
+    * (no corner): all four corner points, only in a rows collection (see the rows prefix above)
 * ...lvp...: line vortex point
     * S...: start
     * E...: end
@@ -498,6 +502,16 @@ The standard abbreviations and names are given below for reference. See the sect
 * Non-local reference examples
     * Text: ...relative to the first Airplane's second Wing's third strip's leading edge point...
     * Variables: `..._Slep3Wn2P1`
+
+### 14. Rounding origin
+
+* Only relevant in runs using the GPU kernels (a free flight problem's `Approximations` with `kernel_precision="mixed"`)
+* The origin of the float32 coordinates in one call of the GPU's mixed precision ring vortex kernel: the centroid of the call's points. The kernel rounds every point and ring vortex point to float32 relative to it, which keeps float32's rounding errors small near the points (see `pterasoftware/_gpu_kernels.py`'s `near_distance`). Each call has its own rounding origin, so it is only used inside that kernel and the function that prepares its inputs.
+* Ownership: one GPU kernel call
+* Local reference examples
+    * Text: ...relative to the rounding origin...
+    * Variables: `..._Ro`
+* The position of the rounding origin itself follows the usual pattern (e.g., `Ro_GP1_CgP1` is the rounding origin's position in the first Airplane's geometry axes, relative to its CG).
 
 ## Reference Frames
 
