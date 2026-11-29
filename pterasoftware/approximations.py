@@ -134,9 +134,9 @@ class Approximations:
     about 1e-6 of the call's peak velocity (at most about 5e-6), and in ensembles of
     free flights its effect on the forces was within the noise of a 1e-6 m/s change in
     the air speed (experimental/float32_study/RESULTS.md). On the FAAV flap driven free
-    flight example it made the run about 1.3 to 1.4 times faster on an RTX 5070 Ti (more
-    with longer wakes: 3.7 times with a 6 flap wake). fast() and fast_coarse() leave it
-    at "float64", since they can't assume a GPU.
+    flight example it made the run about 1.4 times faster on an RTX 5070 Ti (more with
+    longer wakes: 3.7 times with a 6 flap wake). fast() and fast_coarse() leave it at
+    "float64", since they can't assume a GPU.
     """
 
     __slots__ = (

@@ -31,8 +31,8 @@ evaluates in float64 with exactly the CPU kernel's formulas. On the FAAV about 0
    kernel's formulas on the float64 coordinates) and adds them, counting the vertex hits
    as the CPU kernel does.
 4. On the GPU, reduce_slices adds each point's partial sums (the ring vortices are split
-   into slices so that a call with few points still fills the GPU), and the result comes
-   back in one copy.
+   into slices so that a call with few points still fills the GPU), writing the result
+   straight into pinned host memory, so nothing is copied back.
 
 **How it mimics the CPU kernel.** The CUDA source uses the CPU kernel's names
 (_aerodynamics_functions._ring_vortex_leg): r1 and r2 are the vectors from the point to
@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import importlib.resources
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from numba import njit
@@ -565,30 +565,439 @@ def _num_slices(num_points: int, num_rings: int, multiprocessors: int) -> int:
     return int(max(1, min(target_blocks // blocks_x, num_rings // _MIN_SLICE_LENGTH)))
 
 
-# The pinned (page locked) host buffer the inputs are packed into, which copies to the
-# GPU faster than ordinary memory, and the CuPy memory object that owns it. It is grown
-# when a call needs more, and reused otherwise. Each call waits for its result before
-# returning, so no copy from it is still running when the next call refills it.
-_host_buffer: np.ndarray | None = None
-_host_memory: Any = None
+# The alignment, in bytes, of each array carved out of the workspace's buffers. CUDA
+# reads memory fastest from addresses aligned to 256 bytes, and every element type here
+# divides it.
+_WORKSPACE_ALIGNMENT = 256
+
+# The most call plans kept at once (see _plan_call). A run makes calls of a few hundred
+# distinct shapes (each time step's wake has its own number of ring vortices until the
+# wake is truncated), and each plan is only views into the workspace, so this only
+# bounds memory in an unusually long run.
+_MAX_CALL_PLANS = 1024
 
 
-def _pinned_buffer(num_bytes: int) -> np.ndarray:
-    """Returns a pinned host byte buffer of num_bytes bytes.
+def _aligned(num_bytes: int) -> int:
+    """Returns num_bytes rounded up to a multiple of _WORKSPACE_ALIGNMENT.
 
-    It exists so that each call reuses one pinned buffer instead of allocating one,
-    which is slow.
-
-    :param num_bytes: The number of bytes needed.
-    :return: A (num_bytes,) uint8 ndarray view of the buffer.
+    :param num_bytes: A number of bytes.
+    :return: The rounded number of bytes.
     """
-    global _host_buffer, _host_memory
-    if _host_buffer is None or _host_buffer.size < num_bytes:
+    return -(-num_bytes // _WORKSPACE_ALIGNMENT) * _WORKSPACE_ALIGNMENT
+
+
+class _Workspace:
+    """A class used to contain the buffers every GPU kernel call reuses.
+
+    It exists because allocating each call's input, work, and result arrays anew cost
+    about 10 to 20 microseconds per call, on calls of about 100 to 500 microseconds. The
+    buffers grow when a call needs more and are reused otherwise. Each call waits for
+    its result before returning, so no kernel or copy is still using a buffer when the
+    next call refills it.
+
+    **Contains the following attributes:**
+
+    host_inputs: The pinned (page locked) host buffer the inputs are packed into, which
+    copies to the GPU faster than ordinary memory, as a uint8 ndarray.
+
+    host_results: The pinned host buffer the results are written into, as a uint8
+    ndarray.
+
+    device_results: The same memory as host_results, as a CuPy uint8 array the kernels
+    write into directly. A GPU with unified addressing (every GPU CuPy supports on 64
+    bit systems) reads and writes pinned host memory at the same address the CPU uses,
+    so reduce_slices writes each result straight into host memory, and a call only waits
+    for the GPU instead of copying the result back (a copy back cost about 30
+    microseconds per call, almost all of it fixed overhead, even for a few hundred
+    bytes).
+
+    device_inputs: The GPU buffer the inputs are copied into, as a CuPy uint8 array.
+
+    device_work: The GPU buffer the work arrays are carved from, as a CuPy uint8 array.
+
+    plans: The call plans made so far, keyed by (num_points, num_rings) (see
+    _plan_call). Each holds views into these buffers, so growing a buffer clears them.
+    """
+
+    __slots__ = (
+        "host_inputs",
+        "host_results",
+        "device_results",
+        "device_inputs",
+        "device_work",
+        "_memories",
+        "plans",
+    )
+
+    def __init__(self) -> None:
+        """The initialization method.
+
+        :return: None
+        """
+        self.host_inputs: np.ndarray | None = None
+        self.host_results: np.ndarray | None = None
+        self.device_results: Any = None
+        self.device_inputs: Any = None
+        self.device_work: Any = None
+        # The CuPy pinned memory objects that own host_inputs and host_results.
+        self._memories: dict[str, Any] = {}
+        self.plans: dict[tuple[int, int], _CallPlan] = {}
+
+    def ensure(self, input_bytes: int, work_bytes: int, result_bytes: int) -> None:
+        """Grows any buffer smaller than its call needs, to twice its old size or the
+        need, whichever is larger, and clears the plans if any buffer grew.
+
+        :param input_bytes: The bytes the call's packed inputs need, on the host and on
+            the GPU.
+        :param work_bytes: The bytes the call's work arrays need on the GPU.
+        :param result_bytes: The bytes the call's result needs in pinned host memory.
+        :return: None
+        """
+        # CuPy, to allocate the pinned host memory and the GPU memory.
         cupy, _ = _gpu.require()
-        size = max(num_bytes, 2 * (0 if _host_buffer is None else _host_buffer.size))
-        _host_memory = cupy.cuda.alloc_pinned_memory(size)
-        _host_buffer = np.frombuffer(_host_memory, dtype=np.uint8, count=size)
-    return _host_buffer[:num_bytes]
+
+        # Whether any buffer grew (and so is a new allocation).
+        grew = False
+
+        def grown(current: Any, need: int) -> int | None:
+            # The buffer's current size in bytes, or 0 if it hasn't been made yet.
+            size = 0 if current is None else current.size
+
+            # None if the buffer already holds need bytes. Otherwise its new size: twice
+            # its old size, or the need, whichever is larger. Doubling means a run whose
+            # wake grows a little each time step regrows each buffer only a few times.
+            return None if size >= need else max(need, 2 * size)
+
+        # Grow the pinned host input buffer, which _pack_inputs fills.
+        size = grown(self.host_inputs, input_bytes)
+        if size is not None:
+            # Allocate the pinned memory. The CuPy memory object owns it, so keep it in
+            # _memories, or the memory would be freed.
+            self._memories["inputs"] = cupy.cuda.alloc_pinned_memory(size)
+
+            # View it as a NumPy byte array, which copies nothing.
+            self.host_inputs = np.frombuffer(
+                self._memories["inputs"], dtype=np.uint8, count=size
+            )
+            grew = True
+
+        # Grow the pinned host result buffer, which reduce_slices writes into.
+        size = grown(self.host_results, result_bytes)
+        if size is not None:
+            # Allocate it and view it as a NumPy byte array, as for the inputs.
+            self._memories["results"] = cupy.cuda.alloc_pinned_memory(size)
+            self.host_results = np.frombuffer(
+                self._memories["results"], dtype=np.uint8, count=size
+            )
+
+            # The same pinned memory, as an array the kernels can write into (see
+            # device_results). It wraps the memory's address as an unowned CuPy array:
+            # the pinned memory object still owns it, and the CuPy array only points at
+            # it, on the current GPU.
+            self.device_results = cupy.ndarray(
+                (size,),
+                dtype=cupy.uint8,
+                memptr=cupy.cuda.MemoryPointer(
+                    cupy.cuda.UnownedMemory(
+                        self._memories["results"].ptr,
+                        size,
+                        self._memories["results"],
+                        device_id=cupy.cuda.Device().id,
+                    ),
+                    0,
+                ),
+            )
+            grew = True
+
+        # Grow the GPU input buffer, which the packed inputs are copied into.
+        size = grown(self.device_inputs, input_bytes)
+        if size is not None:
+            self.device_inputs = cupy.empty(size, dtype=cupy.uint8)
+            grew = True
+
+        # Grow the GPU work buffer, which the work arrays are carved from.
+        size = grown(self.device_work, work_bytes)
+        if size is not None:
+            self.device_work = cupy.empty(size, dtype=cupy.uint8)
+            grew = True
+
+        # A buffer that grew is a new allocation, so every plan's views still point at
+        # the old one. Clear the plans, so each shape's next call makes a new plan on
+        # the new buffers.
+        if grew:
+            self.plans.clear()
+
+
+class _CallPlan(NamedTuple):
+    """The views and launch arguments of every call with one (num_points, num_rings)
+    shape, made once and reused (see _plan_call).
+
+    It exists because making the eight input views, the five work arrays, and the
+    argument tuples anew cost about 50 microseconds of Python per call.
+
+    **Contains the following attributes:**
+
+    host_inputs_bytes: The bytes of the workspace's host input buffer this shape uses.
+
+    host_doubles: Their float64 part, which _pack_inputs fills.
+
+    host_singles: Their float32 part, which _pack_inputs fills.
+
+    device_inputs_bytes: The bytes of the GPU input buffer this shape uses, which the
+    host bytes are copied into.
+
+    device_result: The (num_points, 5) result array reduce_slices writes into, in the
+    workspace's pinned host memory (see _Workspace.device_results): each point's
+    velocity, then its start and end vertex hits.
+
+    host_result: The same memory, as a NumPy array.
+
+    blocks: The launch grid of pass_a and pass_b: (blocks along x, slices).
+
+    reduce_blocks: The launch grid of reduce_slices.
+
+    pass_a_arguments: pass_a's arguments, with None in place of the near distance
+    squared, which differs between calls.
+
+    pass_b_arguments: pass_b's arguments, the same way.
+
+    reduce_arguments: reduce_slices' arguments.
+    """
+
+    host_inputs_bytes: np.ndarray
+    host_doubles: np.ndarray
+    host_singles: np.ndarray
+    device_inputs_bytes: Any
+    device_result: Any
+    host_result: np.ndarray
+    blocks: tuple[int, int]
+    reduce_blocks: tuple[int]
+    pass_a_arguments: list[Any]
+    pass_b_arguments: list[Any]
+    reduce_arguments: tuple[Any, ...]
+
+
+# The index of the near distance squared in pass_a's and pass_b's arguments.
+_PASS_A_NEAR_SQ_INDEX = 6
+_PASS_B_NEAR_SQ_INDEX = 11
+
+# The buffers every call reuses, made on the first call.
+_workspace: _Workspace | None = None
+
+
+def _plan_call(num_points: int, num_rings: int) -> _CallPlan:
+    """Returns the call plan for calls with num_points points and num_rings ring
+    vortices, making it the first time.
+
+    It exists so that a run, whose calls repeat a few hundred shapes thousands of times,
+    builds each shape's views and launch arguments once instead of on every call.
+
+    The layout of the inputs is _pack_inputs' (see its docstring): count = 3 *
+    num_points + 21 * num_rings float64 values, then as many float32 values. The work
+    arrays are those the header comment of _gpu_kernels.cu describes, each aligned to
+    _WORKSPACE_ALIGNMENT bytes in the workspace's work buffer. The result is in the
+    workspace's pinned host memory.
+
+    :param num_points: The number of points. It must be positive.
+    :param num_rings: The number of ring vortices. It must be positive.
+    :return: The call plan.
+    """
+    # Make the workspace on the first call.
+    global _workspace
+    if _workspace is None:
+        _workspace = _Workspace()
+
+    # Reuse this shape's plan if an earlier call made it.
+    plan = _workspace.plans.get((num_points, num_rings))
+    if plan is not None:
+        return plan
+
+    # CuPy, for the GPU views' types.
+    cupy, _ = _gpu.require()
+    # Only the GPU's multiprocessor count is needed here, to choose the slices. The
+    # kernels are launched by collapsed_velocities_from_ring_vortices_mixed.
+    _, _, _, multiprocessors = _kernels()
+
+    # The launch layout: blocks of _THREADS points along the grid's x, and the ring
+    # vortices split into slices of slice_length along its y.
+
+    # The number of slices, enough to fill the GPU (see _num_slices).
+    slices = _num_slices(num_points, num_rings, multiprocessors)
+
+    # The ring vortices per slice, rounded up (-(-a // b) divides rounding up), so the
+    # slices cover every ring vortex.
+    slice_length = -(-num_rings // slices)
+
+    # The blocks of _THREADS points needed to cover every point, rounded up the same
+    # way.
+    blocks_x = -(-num_points // _THREADS)
+
+    # The byte sizes of the inputs and of each work array.
+
+    # The number of values of each precision (see _pack_inputs): 3 per point and 21 per
+    # ring vortex.
+    count = 3 * num_points + 21 * num_rings
+
+    # The inputs' bytes: 8 per float64 value plus 4 per float32 value.
+    input_bytes = 12 * count
+
+    # The work arrays have one entry per slice and point.
+    entries = slices * num_points
+
+    # Each work array's bytes, rounded up to the alignment:
+    sizes = {
+        # partial: pass_a's and pass_b's velocity sums, 3 float64 values per entry.
+        "partial": _aligned(8 * 3 * entries),
+        # near_list: pass_a's list of near legs, _NEAR_LIST_LENGTH int32 leg codes per
+        # entry.
+        "near_list": _aligned(4 * _NEAR_LIST_LENGTH * entries),
+        # near_count: how many near legs pass_a found, one int32 per entry.
+        "near_count": _aligned(4 * entries),
+        # hits: pass_b's start and end vertex hits, two int32 values per entry.
+        "hits": _aligned(4 * 2 * entries),
+    }
+
+    # Grow the workspace's buffers if this shape needs more than they hold: the inputs,
+    # the work arrays, and the result (5 float64 values per point). If any buffer grows,
+    # the other shapes' plans are cleared (see _Workspace.ensure).
+    _workspace.ensure(input_bytes, sum(sizes.values()), 8 * 5 * num_points)
+
+    # ensure made both host buffers, so they aren't None.
+    assert _workspace.host_inputs is not None
+    assert _workspace.host_results is not None
+
+    # The host and GPU input views: the float64 values, then the float32 ones.
+
+    # The pinned host bytes this shape uses, which _pack_inputs fills.
+    host_inputs_bytes = _workspace.host_inputs[:input_bytes]
+
+    # The GPU bytes this shape uses, which the host bytes are copied into.
+    device_inputs_bytes = _workspace.device_inputs[:input_bytes]
+
+    # The GPU bytes as count float64 values (8 bytes each), then count float32 values.
+    doubles = device_inputs_bytes[: 8 * count].view(cupy.float64)
+    singles = device_inputs_bytes[8 * count :].view(cupy.float32)
+
+    # The points' values and the number of ring vortices, for the offsets below.
+    p = 3 * num_points
+    r = num_rings
+
+    # The float64 arrays, in _pack_inputs' order. The points: 3 rows of num_points.
+    deviceRowsP_GP1_CgP1 = doubles[0:p]
+    # The ring vortices' vertices: 12 rows of num_rings, x then y then z.
+    deviceRowsRvp_GP1_CgP1 = doubles[p : p + 12 * r]
+    # Each ring vortex's c1: 1 row.
+    device_c1s = doubles[p + 12 * r : p + 13 * r]
+    # Each leg's c2: 4 rows.
+    device_c2s = doubles[p + 13 * r : p + 17 * r]
+    # Each leg's valid flag: 4 rows.
+    device_valid = doubles[p + 17 * r : p + 21 * r]
+
+    # The float32 arrays, in _pack_inputs' order. The points relative to the rounding
+    # origin: 3 rows.
+    deviceRowsP_GP1_Ro = singles[0:p]
+    # The vertices relative to the rounding origin: 12 rows.
+    deviceRowsRvp_GP1_Ro = singles[p : p + 12 * r]
+    # The float32 terms: 9 rows (c1, the four c2, and the bounding sphere).
+    device_float_terms = singles[p + 12 * r : p + 21 * r]
+
+    # The work arrays, carved from the work buffer in order.
+    work: dict[str, Any] = {}
+
+    # The start of the next work array in the work buffer, in bytes.
+    offset = 0
+    for name, size in sizes.items():
+        # Give the work array the next size bytes, then move past them.
+        work[name] = _workspace.device_work[offset : offset + size]
+        offset += size
+
+    # View each work array's bytes, without its alignment padding, as its type.
+    partial = work["partial"][: 8 * 3 * entries].view(cupy.float64)
+    near_list = work["near_list"][: 4 * _NEAR_LIST_LENGTH * entries].view(cupy.int32)
+    near_count = work["near_count"][: 4 * entries].view(cupy.int32)
+    hits = work["hits"][: 4 * 2 * entries].view(cupy.int32)
+
+    # The result, in pinned host memory that the kernels and the CPU both see: one row
+    # per point, of its velocity's three components, then its start and end vertex hits.
+    # This is the GPU's view, which reduce_slices writes into.
+    device_result = (
+        _workspace.device_results[: 8 * 5 * num_points]
+        .view(cupy.float64)
+        .reshape(num_points, 5)
+    )
+
+    # And the CPU's view of the same memory, which the call reads after the GPU
+    # finishes.
+    host_result = (
+        _workspace.host_results[: 8 * 5 * num_points]
+        .view(np.float64)
+        .reshape(num_points, 5)
+    )
+
+    # Store the views and each kernel's arguments, in the order of its C parameters,
+    # with each scalar in its C type.
+    plan = _CallPlan(
+        host_inputs_bytes=host_inputs_bytes,
+        # The host bytes as count float64 values, then count float32 values, the arrays
+        # _pack_inputs fills.
+        host_doubles=host_inputs_bytes[: 8 * count].view(np.float64),
+        host_singles=host_inputs_bytes[8 * count :].view(np.float32),
+        device_inputs_bytes=device_inputs_bytes,
+        device_result=device_result,
+        host_result=host_result,
+        # pass_a and pass_b: blocks_x blocks of points by slices.
+        blocks=(blocks_x, slices),
+        # reduce_slices: blocks_x blocks of points, each adding its points' slices.
+        reduce_blocks=(blocks_x,),
+        pass_a_arguments=[
+            deviceRowsP_GP1_Ro,
+            np.int32(num_points),
+            deviceRowsRvp_GP1_Ro,
+            device_float_terms,
+            np.int32(num_rings),
+            np.int32(slice_length),
+            # The near distance squared, which each call puts in.
+            None,
+            partial,
+            near_list,
+            near_count,
+        ],
+        pass_b_arguments=[
+            deviceRowsP_GP1_CgP1,
+            deviceRowsP_GP1_Ro,
+            np.int32(num_points),
+            deviceRowsRvp_GP1_CgP1,
+            device_c1s,
+            device_c2s,
+            device_valid,
+            deviceRowsRvp_GP1_Ro,
+            device_float_terms,
+            np.int32(num_rings),
+            np.int32(slice_length),
+            # The near distance squared, which each call puts in.
+            None,
+            partial,
+            near_list,
+            near_count,
+            hits,
+        ],
+        reduce_arguments=(
+            partial,
+            hits,
+            np.int32(num_points),
+            np.int32(slices),
+            device_result,
+        ),
+    )
+
+    # Keep at most _MAX_CALL_PLANS plans. Past that, start over, which is simpler than
+    # tracking which plans are old and costs only remaking the plans still in use.
+    if len(_workspace.plans) >= _MAX_CALL_PLANS:
+        _workspace.plans.clear()
+
+    # Save the plan for this shape's later calls.
+    _workspace.plans[(num_points, num_rings)] = plan
+    return plan
 
 
 def collapsed_velocities_from_ring_vortices_mixed(
@@ -622,7 +1031,9 @@ def collapsed_velocities_from_ring_vortices_mixed(
     (median about 7e-7, at most about 5e-6, on the FAAV's and the pterosaur's recorded
     calls). The result is deterministic: the same inputs give the same bits.
 
-    Each call copies its inputs to the GPU in one copy, and its result back in one copy.
+    Each call copies its inputs to the GPU in one copy, and the kernels write the result
+    straight into pinned host memory, so nothing is copied back. Every buffer is reused
+    across calls (see _Workspace and _plan_call).
 
     :param stackP_GP1_CgP1: A (N,3) ndarray of floats representing the positions of N
         points (in the first Airplane's geometry axes, relative to the first Airplane's
@@ -687,113 +1098,63 @@ def collapsed_velocities_from_ring_vortices_mixed(
         )
         return np.zeros((num_points, 3), dtype=float)
 
-    cupy, _ = _gpu.require()
-    pass_a, pass_b, reduce_slices, multiprocessors = _kernels()
+    # The views and launch arguments for this call's shape, made on the first call of
+    # each shape and reused after (see _plan_call).
+    plan = _plan_call(num_points, num_rings)
 
-    # Step 1 (CPU): pack every input into one pinned buffer: count float64 values, then
-    # count float32 values (count = 3 per point and 21 per ring vortex, see _pack_inputs
-    # for the layout). It also counts the degenerate legs and returns the near distance
-    # squared.
-    count = 3 * num_points + 21 * num_rings
-    host = _pinned_buffer(12 * count)
+    # The compiled kernels (compiled on the first call, see _kernels).
+    pass_a, pass_b, reduce_slices, _ = _kernels()
+
+    # Step 1 (CPU): pack every input into the plan's part of the pinned buffer: count
+    # float64 values, then count float32 values (count = 3 per point and 21 per ring
+    # vortex, see _pack_inputs for the layout). It also counts the degenerate legs and
+    # returns the near distance squared.
     near_sq = _pack_inputs(
         np.ascontiguousarray(stackP_GP1_CgP1, dtype=float),
         *rings,
-        host[: 8 * count].view(np.float64),
-        host[8 * count :].view(np.float32),
+        plan.host_doubles,
+        plan.host_singles,
     )
 
-    # Copy the buffer to the GPU in one copy, then take views of each array in it (the
-    # views copy nothing; they point the kernels at the right part of the buffer).
-    device = cupy.empty(12 * count, dtype=cupy.uint8)
-    device.set(host)
-    doubles = device[: 8 * count].view(cupy.float64)
-    singles = device[8 * count :].view(cupy.float32)
-    p = 3 * num_points
-    r = num_rings
-    deviceRowsP_GP1_CgP1 = doubles[0:p]
-    deviceRowsRvp_GP1_CgP1 = doubles[p : p + 12 * r]
-    device_c1s = doubles[p + 12 * r : p + 13 * r]
-    device_c2s = doubles[p + 13 * r : p + 17 * r]
-    device_valid = doubles[p + 17 * r : p + 21 * r]
-    deviceRowsP_GP1_Ro = singles[0:p]
-    deviceRowsRvp_GP1_Ro = singles[p : p + 12 * r]
-    device_float_terms = singles[p + 12 * r : p + 21 * r]
+    # Copy the packed inputs to the GPU in one copy. The plan's views point each kernel
+    # argument at its part of the copy.
+    plan.device_inputs_bytes.set(plan.host_inputs_bytes)
 
-    # The launch layout: blocks of _THREADS points along the grid's x (blocks_x of
-    # them), and the ring vortices split into slices of slice_length along its y.
-    slices = _num_slices(num_points, num_rings, multiprocessors)
-    slice_length = -(-num_rings // slices)
-    blocks_x = -(-num_points // _THREADS)
+    # Steps 2 to 4 (GPU): pass_a (every leg in float32 except the near ones, which it
+    # lists), pass_b (the listed near legs in float64, with the vertex hits), and
+    # reduce_slices (each point's total over the slices).
 
-    # The GPU work arrays, one entry per (slice, point): pass_a's partial sums, its near
-    # lists and their lengths, and pass_b's vertex hits. Then the result, one row per
-    # point: the velocity, then the start and end vertex hits.
-    partial = cupy.empty((slices, num_points, 3), dtype=cupy.float64)
-    near_list = cupy.empty((slices, num_points, _NEAR_LIST_LENGTH), dtype=cupy.int32)
-    near_count = cupy.empty((slices, num_points), dtype=cupy.int32)
-    hits = cupy.empty((slices, num_points, 2), dtype=cupy.int32)
-    result = cupy.empty((num_points, 5), dtype=cupy.float64)
-
-    # Step 2 (GPU): every leg in float32 except the near ones, which are listed. Each
-    # launch is kernel(grid, block, arguments): here a grid of blocks_x by slices
-    # blocks, _THREADS threads per block, and the arguments in the order of pass_a's C
-    # parameters, with each scalar in its C type (see _kernels). The launches return at
-    # once, and the GPU runs them in order.
+    # The kernels take the near distance squared as a C float, so round it to float32.
     near_sq32 = np.float32(near_sq)
-    pass_a(
-        (blocks_x, slices),
-        (_THREADS,),
-        (
-            deviceRowsP_GP1_Ro,
-            np.int32(num_points),
-            deviceRowsRvp_GP1_Ro,
-            device_float_terms,
-            np.int32(num_rings),
-            np.int32(slice_length),
-            near_sq32,
-            partial,
-            near_list,
-            near_count,
-        ),
-    )
 
-    # Step 3 (GPU): the listed near legs in float64, with the vertex hits.
-    pass_b(
-        (blocks_x, slices),
-        (_THREADS,),
-        (
-            deviceRowsP_GP1_CgP1,
-            deviceRowsP_GP1_Ro,
-            np.int32(num_points),
-            deviceRowsRvp_GP1_CgP1,
-            device_c1s,
-            device_c2s,
-            device_valid,
-            deviceRowsRvp_GP1_Ro,
-            device_float_terms,
-            np.int32(num_rings),
-            np.int32(slice_length),
-            near_sq32,
-            partial,
-            near_list,
-            near_count,
-            hits,
-        ),
-    )
+    # Only the near distance squared differs between calls of one shape. Copy the plan's
+    # argument lists, so the plan keeps its None placeholders for the next call, and put
+    # this call's near distance squared in their place.
+    pass_a_arguments = plan.pass_a_arguments.copy()
+    pass_a_arguments[_PASS_A_NEAR_SQ_INDEX] = near_sq32
+    pass_b_arguments = plan.pass_b_arguments.copy()
+    pass_b_arguments[_PASS_B_NEAR_SQ_INDEX] = near_sq32
 
-    # Step 4 (GPU): each point's total over the slices.
-    reduce_slices(
-        (blocks_x,),
-        (_THREADS,),
-        (partial, hits, np.int32(num_points), np.int32(slices), result),
-    )
+    # Launch the kernels. Each launch is kernel(grid, block, arguments): the plan's
+    # grid, _THREADS threads per block, and the arguments as a tuple. The launches
+    # return at once, and the GPU runs them in order.
+    pass_a(plan.blocks, (_THREADS,), tuple(pass_a_arguments))
+    pass_b(plan.blocks, (_THREADS,), tuple(pass_b_arguments))
+    reduce_slices(plan.reduce_blocks, (_THREADS,), plan.reduce_arguments)
 
-    # Copy the result back in one copy (this waits for the GPU to finish), and add the
-    # vertex hits to the counts as the CPU kernel does: index 1 counts points on a leg's
-    # start vertex, and index 2 points on its end vertex.
-    host_result = result.get()
-    singularity_counts[1] += int(host_result[:, 3].sum())
-    singularity_counts[2] += int(host_result[:, 4].sum())
-    stackVInd_GP1__E: np.ndarray = np.ascontiguousarray(host_result[:, :3])
+    # Wait for the GPU to finish. reduce_slices wrote the result straight into pinned
+    # host memory (see _Workspace.device_results), so it is then in plan.host_result
+    # with no copy back.
+    cupy, _ = _gpu.require()
+    cupy.cuda.get_current_stream().synchronize()
+
+    # Add the vertex hits to the counts as the CPU kernel does: index 1 counts points on
+    # a leg's start vertex (the result's column 3), and index 2 points on its end vertex
+    # (column 4).
+    singularity_counts[1] += int(plan.host_result[:, 3].sum())
+    singularity_counts[2] += int(plan.host_result[:, 4].sum())
+
+    # Copy the velocities (columns 0 to 2) out of the pinned array, since the next call
+    # reuses it.
+    stackVInd_GP1__E: np.ndarray = plan.host_result[:, :3].copy()
     return stackVInd_GP1__E

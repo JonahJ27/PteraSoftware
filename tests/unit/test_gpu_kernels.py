@@ -627,20 +627,84 @@ class TestCollapsedVelocitiesFromRingVorticesMixed(unittest.TestCase):
         )
         np.testing.assert_array_equal(mixed_counts, np.zeros(3, dtype=np.int64))
 
-    def test_a_larger_call_grows_the_pinned_buffer(self) -> None:
-        """Test that a call larger than the pinned buffer grows it and still matches the
-        CPU kernel, and that a smaller call after it reuses it."""
-        _gpu_kernels._host_buffer = None
+    def test_a_larger_call_grows_the_workspace(self) -> None:
+        """Test that a call larger than the workspace's buffers grows them, clears the
+        call plans made on the old buffers, and still matches the CPU kernel, and that a
+        smaller call after it reuses the grown buffers."""
+        _gpu_kernels._workspace = None
         self._wake_at(self.fixture["collocation_points"])
-        assert _gpu_kernels._host_buffer is not None
-        small_size = _gpu_kernels._host_buffer.size
+        workspace = _gpu_kernels._workspace
+        assert workspace is not None
+        assert workspace.host_inputs is not None
+        small_size = workspace.host_inputs.size
+        small_device = workspace.device_inputs
         (cpu, _), (mixed, _) = self._wake_at(self.fixture["wake_points"])
-        assert _gpu_kernels._host_buffer is not None
-        self.assertGreater(_gpu_kernels._host_buffer.size, small_size)
+        assert workspace.host_inputs is not None
+        self.assertGreater(workspace.host_inputs.size, small_size)
+        self.assertIsNot(workspace.device_inputs, small_device)
+        self.assertEqual(len(workspace.plans), 1)
         self.assertLess(_relative_error(mixed, cpu), _MIXED_TOLERANCE)
-        large = _gpu_kernels._host_buffer
+        large_host = workspace.host_inputs
+        large_device = workspace.device_inputs
+        large_work = workspace.device_work
         self._wake_at(self.fixture["collocation_points"])
-        self.assertIs(_gpu_kernels._host_buffer, large)
+        self.assertIs(workspace.host_inputs, large_host)
+        self.assertIs(workspace.device_inputs, large_device)
+        self.assertIs(workspace.device_work, large_work)
+
+    def test_returned_arrays_are_not_overwritten_by_later_calls(self) -> None:
+        """Test that each call returns its own array, not a view of the reused pinned
+        result buffer: a later call of the same shape, with other strengths, leaves an
+        earlier result unchanged, and reuses the same call plan."""
+        points = self.fixture["collocation_points"]
+        strengths = self.fixture["wake_strengths"]
+        first, _ = _mixed(
+            points,
+            self.wake,
+            strengths,
+            self.fixture["wake_r_c0s"],
+            self.fixture["wake_ages"],
+        )
+        kept = first.copy()
+        workspace = _gpu_kernels._workspace
+        assert workspace is not None
+        plan = workspace.plans[(points.shape[0], strengths.shape[0])]
+        second, _ = _mixed(
+            points,
+            self.wake,
+            2.0 * strengths,
+            self.fixture["wake_r_c0s"],
+            self.fixture["wake_ages"],
+        )
+        np.testing.assert_array_equal(first, kept)
+        self.assertFalse(np.array_equal(second, first))
+        self.assertIs(workspace.plans[(points.shape[0], strengths.shape[0])], plan)
+
+    def test_interleaved_call_shapes_give_the_same_results(self) -> None:
+        """Test that calls of different shapes in turn (as a run makes them) each give
+        the same bits as the first call of their shape, so no call plan's views are
+        disturbed by another's."""
+        shapes = [
+            (self.fixture["collocation_points"], self.wake),
+            (self.fixture["wake_points"], self.wake),
+            (self.fixture["collocation_points"], self.bound),
+        ]
+
+        def run(index: int) -> np.ndarray:
+            points, rings = shapes[index]
+            prefix = "wake" if rings is self.wake else "bound"
+            velocities, _ = _mixed(
+                points,
+                rings,
+                self.fixture[f"{prefix}_strengths"],
+                self.fixture[f"{prefix}_r_c0s"],
+                self.fixture["wake_ages"] if prefix == "wake" else None,
+            )
+            return velocities
+
+        firsts = [run(index) for index in range(len(shapes))]
+        for index in (2, 0, 1, 1, 0, 2):
+            np.testing.assert_array_equal(run(index), firsts[index])
 
 
 if __name__ == "__main__":
