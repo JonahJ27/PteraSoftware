@@ -119,6 +119,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `steady_ring_vortex_lattice_method.py`: Steady ring VLM solver
     - `trim.py`: Trim analysis functionality
     - `unsteady_ring_vortex_lattice_method.py`: Unsteady ring UVLM solver
+- `robots/`: Directory with one folder per robot (`faav/`, `pterosaur/`), each holding its hardware parameters (the wing, powertrain, and crank linkage JSON files the flap driven examples load) and Ptera Software's overlay for its MuJoCo model. Each robot's `cad/` subfolder holds its CAD export (MJCF, URDF, and meshes) and is not included in version control
 - `scripts/`: Directory with maintenance and tooling scripts
     - `hero_generation/`: Scripts for creating and finalizing the README hero graphic
         - `create_solve_and_save_hero.py`: Creates, solves, and saves the hero simulation

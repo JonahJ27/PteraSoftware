@@ -27,14 +27,14 @@ import numpy as np
 # pterasoftware" in your terminal.
 import pterasoftware as ps
 
-# Load the hardware's parameters from the JSON files in the flap_drive_parameters
-# directory next to this script, which the flap driven examples share: the model 5
-# wing's outline and mass (pterosaur_model_5_wing.json), the powertrain's motor, motor
-# controller, gearbox, and feedback gains (pterosaur_mad_m13_kv90_powertrain.json), and
-# the crank linkage's geometry (pterosaur_crank_linkage.json). Edit those files to
-# change the hardware. The flight condition and the simulation's settings are defined in
-# this script, below.
-PARAMETERS_DIRECTORY = Path(__file__).resolve().parent / "flap_drive_parameters"
+# Load the hardware's parameters from the JSON files in this robot's folder,
+# robots/pterosaur (the pterosaur's parameters, shared by its flap driven examples): the
+# model 5 wing's outline and mass (pterosaur_model_5_wing.json), the powertrain's motor,
+# motor controller, gearbox, and feedback gains
+# (pterosaur_mad_m13_kv90_powertrain.json), and the crank linkage's geometry
+# (pterosaur_crank_linkage.json). Edit those files to change the hardware. The flight
+# condition and the simulation's settings are defined in this script, below.
+PARAMETERS_DIRECTORY = Path(__file__).resolve().parent.parent / "robots" / "pterosaur"
 
 
 def load_parameters(file_name: str) -> dict[str, Any]:

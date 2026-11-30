@@ -47,14 +47,14 @@ import numpy as np
 # pterasoftware" in your terminal.
 import pterasoftware as ps
 
-# Load the hardware's parameters from the JSON files in the flap_drive_parameters
-# directory next to this script, which the flap driven examples share: the FAAV small
-# wing's outline and mass (faav_small_wing.json), the powertrain's motor, motor
-# controller, gearbox, and feedback gains (faav_at2303_1500kv_powertrain.json), and the
-# crank linkage's geometry (faav_crank_linkage.json). Edit those files to change the
-# hardware, or load faav_large_wing.json for the FAAV's 530 millimeter wing. The flight
-# condition and the simulation's settings are defined in this script, below.
-PARAMETERS_DIRECTORY = Path(__file__).resolve().parent / "flap_drive_parameters"
+# Load the hardware's parameters from the JSON files in this robot's folder, robots/faav
+# (the FAAV's parameters, shared by its flap driven examples): the FAAV small wing's
+# outline and mass (faav_small_wing.json), the powertrain's motor, motor controller,
+# gearbox, and feedback gains (faav_at2303_1500kv_powertrain.json), and the crank
+# linkage's geometry (faav_crank_linkage.json). Edit those files to change the hardware,
+# or load faav_large_wing.json for the FAAV's 530 millimeter wing. The flight condition
+# and the simulation's settings are defined in this script, below.
+PARAMETERS_DIRECTORY = Path(__file__).resolve().parent.parent / "robots" / "faav"
 
 
 # This records every parameter file this script loads, by name, for the saved run's

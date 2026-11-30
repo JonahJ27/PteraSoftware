@@ -188,10 +188,14 @@ draw.webp
 # parameters, so re-include it past the *.json rule above.
 !/validation/validation_convergence_cache.json
 
-# The flap driven examples load their hardware parameters (the wing, the powertrain,
-# and the crank linkage) from these files, so re-include them past the *.json rule
-# above.
-!/examples/flap_drive_parameters/*.json
+# Each robot's folder holds its hardware parameters (the wing, the powertrain, and the
+# crank linkage, which the flap driven examples load) and Ptera Software's overlay for
+# its MuJoCo model, so re-include them past the *.json rule above.
+!/robots/*/*.json
+
+# Each robot's CAD export (its MJCF, URDF, and meshes) stays out of version control,
+# because it is the hardware's design and this repository is public.
+/robots/*/cad/
 
 # These are the Claude's documentation files to ignore.
 /docs/CLAUDE_*.md
