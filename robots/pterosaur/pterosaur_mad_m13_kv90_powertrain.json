@@ -8,6 +8,9 @@
     "measured_torques_N_m": [0.0, 8.85],
     "measured_currents_A": [4.8, 88.0],
     "rotor_inertia_kg_m2": 0.0004158,
+    "rotor_mass_description": "The mass (kg) of everything that spins with the rotor (the rotor bell with its magnets, the center shaft, and the gear on it), and the distance (m) along the motor's axis from the CAD's whole motor sub-assembly's center of mass to that spinning group's (positive toward the motor's output). The MuJoCo robot model moves this mass out of the CAD's one piece motor sub-assembly into a spinning rotor body, and subtracts its mass and inertia (with the parallel axis terms) from the sub-assembly to leave the stator. null until measured; while null, the rotor body carries no mass and the motor's whole mass stays in the stator, which the model warns about. It matters most for a large motor whose rotor sits far along the axis from the motor's center of mass.",
+    "rotor_mass_kg": null,
+    "rotor_center_of_mass_offset_m": null,
     "continuous_torque_N_m": 8.8,
     "peak_duration_s": 0.5,
     "damping_N_m_s_per_rad": 0.001
