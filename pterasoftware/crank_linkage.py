@@ -4,8 +4,10 @@ a FlapDrive can use as its transmission.
 ENTIRE SCRIPT VALIDATED CORRECT
 
 The linkage connects a gearbox crank to a wing crank through a rigid link. Its geometry
-is described in the plane of the flap (the body y and z axes), and every derivative here
-is analytical.
+is described in the plane of the flap, in the driven Wing's geometry axes (after
+accounting for symmetry) y and z axes, on the Wing's reference side: the same frame as
+the flap angle, the x component of the Wing's angles_Gs_to_Wn_ixyz. Every derivative
+here is analytical.
 
 FlapDrive knows nothing about this linkage. It only calls the four members of the
 flap_drive.Transmission interface (evaluate_angle, evaluate_jacobian, evaluate_hessian,
@@ -157,9 +159,13 @@ class CrankLinkage:
     rigid link of length linkage_length joins its tip to the tip of a wing crank of
     length wing_crank_length, which turns about the shoulder origin with the wing. The
     shoulder origin sits at (gearbox_to_shoulder_y, gearbox_to_shoulder_z) from the
-    gearbox origin in the body y and z axes. The wing crank is rotated from the wing by
-    wing_crank_angle_offset_rad. A motor turns the gearbox crank through a gearbox with
-    a reduction of gear_ratio.
+    gearbox origin in the y and z axes of the driven Wing's geometry axes (after
+    accounting for symmetry), on the Wing's reference side. That is the frame of the flap
+    angle (the x component of the Wing's angles_Gs_to_Wn_ixyz), so the wing angle is 0
+    when the Wing is level and positive when it is up. For a robot whose linkage drives
+    the mirrored side, give the linkage mirrored onto the reference side. The wing crank
+    is rotated from the wing by wing_crank_angle_offset_rad. A motor turns the gearbox
+    crank through a gearbox with a reduction of gear_ratio.
 
     **Conforms to the flap_drive.Transmission protocol:**
 
@@ -177,10 +183,11 @@ class CrankLinkage:
     **Two coordinates:**
 
     The crank angle (the reduction angle, theta_r in the blade element theory code) is
-    the gearbox crank's angle from the body y axis. wing_angle, wing_angle_jacobian,
-    wing_angle_hessian, crank_angles, and crank_angle_derivatives work in it, and they
-    match that code's calcCrankshaftFK, calcCrankshaftJacFK, calcCrankshaftHessFK,
-    calcCrankshaftIK, calcCrankshaftJacIK, and calcCrankshaftHessIK.
+    the gearbox crank's angle from the geometry axes' (after accounting for symmetry) y
+    axis. wing_angle, wing_angle_jacobian, wing_angle_hessian, crank_angles, and
+    crank_angle_derivatives work in it, and they match that code's calcCrankshaftFK,
+    calcCrankshaftJacFK, calcCrankshaftHessFK, calcCrankshaftIK, calcCrankshaftJacIK,
+    and calcCrankshaftHessIK.
 
     The motor angle is the crank angle times gear_ratio. evaluate_angle,
     evaluate_jacobian, evaluate_hessian, and convert_trajectory work in it, because they
@@ -221,11 +228,13 @@ class CrankLinkage:
         """The initialization method.
 
         :param gearbox_to_shoulder_y: The y component of the shoulder origin's position
-            (in body axes, relative to the gearbox origin). It must be a number (int or
-            float) and will be converted internally to a float. The units are in meters.
+            (in the driven Wing's geometry axes after accounting for symmetry, relative to
+            the gearbox origin). It must be a number (int or float) and will be converted
+            internally to a float. The units are in meters.
         :param gearbox_to_shoulder_z: The z component of the shoulder origin's position
-            (in body axes, relative to the gearbox origin). It must be a number (int or
-            float) and will be converted internally to a float. The units are in meters.
+            (in the driven Wing's geometry axes after accounting for symmetry, relative to
+            the gearbox origin). It must be a number (int or float) and will be converted
+            internally to a float. The units are in meters.
         :param wing_crank_length: The length of the wing crank. It must be a positive
             number (int or float) and will be converted internally to a float. The units
             are in meters.

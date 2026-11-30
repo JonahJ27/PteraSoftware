@@ -1,5 +1,6 @@
 {
   "description": "The FAAV's crank linkage between the gearbox output and the wing, in the plane of the flap (the FAAV block of the blade element theory code's runSim). The gearbox crank turns with the gearbox output, a rigid link joins it to the wing crank, and the wing crank turns with the wing about the shoulder. The gear ratio is the powertrain's.",
+  "flap_plane_axes": "y and z are in the driven Wing's geometry axes (after accounting for symmetry), on its reference side (y outboard, z up): the frame of the flap angle, the x component of the Wing's angles_Gs_to_Wn_ixyz, so the wing angle is 0 when level and positive up. A linkage that drives the mirrored side is given mirrored onto the reference side. The FAAV's CAD has this linkage on the left (mirrored) side; the MuJoCo robot loader maps the CAD's linkage here by flipping z (FRD to geometry axes) and mirroring y.",
   "gearbox_to_shoulder_y_m": 0.0253,
   "gearbox_to_shoulder_z_m": 0.0,
   "wing_crank_length_m": 0.009,
