@@ -129,7 +129,7 @@ APPROXIMATIONS = "coarse"
 #     1e-5 m/s in the air speed. Measured on this model with USE_ARRAYS on, on an RTX
 #     5070 Ti (1 held and 6 free flaps, 2 flap wake): about 1.3 times faster, and more
 #     with longer wakes.
-KERNEL_PRECISION = "mixed"
+KERNEL_PRECISION = "float64"
 
 # Define whether to run the solver on its array path (run's use_arrays). The array path
 # computes each time step's geometry, loads, wake, and springs as arrays rather than
