@@ -130,7 +130,7 @@ APPROXIMATIONS = "coarse"
 #     1e-5 m/s in the air speed. Measured on this example with USE_ARRAYS on, on an RTX
 #     5070 Ti: about 1.3 to 1.4 times faster with the 2 flap wake, and more with longer
 #     wakes (3.7 times with a 6 flap wake).
-KERNEL_PRECISION = "float64"
+KERNEL_PRECISION = "mixed"
 
 # Define whether to run the solver on its array path (run's use_arrays). The array path
 # computes each time step's geometry, loads, wake, and springs as arrays rather than
@@ -140,7 +140,7 @@ KERNEL_PRECISION = "float64"
 # than the default (False) and holds several times less memory per time step. Every
 # object is still available after the run: each time step's is built from the arrays the
 # first time it is read.
-USE_ARRAYS = False
+USE_ARRAYS = True
 
 # Define whether to save each run. A run is saved right after the simulation, before any
 # plots open, in its own folder, saved_results/<this script's name>/<date and
