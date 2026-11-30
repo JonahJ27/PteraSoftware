@@ -374,6 +374,73 @@ def make_tracking_flap_drive_fixture(
     return tracking_flap_drive_fixture
 
 
+def make_saturation_controller_fixture() -> (
+    ps.motor_saturation.MotorSaturationController
+):
+    """This method makes a fixture that is a MotorSaturationController whose controller
+    (ESC) peak allowance runs out quickly.
+
+    :return saturation_controller_fixture: MotorSaturationController This is the
+        controller. Its torque equals its current (torque_current_coefficients (1.0,
+        0.0)), and its torque-speed curve, motor, and gearbox limits are too large to
+        bind. Its ESC allows any torque for its 0.01 s peak duration, a fifth of the
+        fixtures' time step, and only 1e-3 N*m once that runs out, so a drive that
+        demands more than that runs out of allowance, and gets it back, several times
+        within each time step.
+    """
+    saturation_controller_fixture = ps.motor_saturation.MotorSaturationController(
+        speed_torque_coefficients=(0.0, 1e6),
+        torque_current_coefficients=(1.0, 0.0),
+        motor_continuous_torque=1e6,
+        motor_peak_duration=1.0,
+        esc_peak_current=1e6,
+        esc_continuous_current=1e-3,
+        esc_peak_duration=0.01,
+        gearbox_max_torque=1e6,
+        gear_ratio=1.0,
+    )
+
+    return saturation_controller_fixture
+
+
+def make_saturating_flap_drive_fixture(
+    list_state_holder: bool,
+) -> tuple[flap_drive.FlapDrive, ps.motor_saturation.MotorSaturationController]:
+    """This method makes a fixture that is a tracking FlapDrive whose actuator limits
+    its torque with the saturation controller fixture.
+
+    :param list_state_holder: Whether the saturation controller is listed in the
+        FlapDrive's actuator_state_holders.
+    :return: A tuple of the FlapDrive, which tracks the sine flap trajectory with the
+        tracking fixture's feedforward and feedback for both Wings, and its
+        MotorSaturationController.
+    """
+    saturation_controller = make_saturation_controller_fixture()
+
+    def actuator(inputs: flap_drive.FlapDriveInputs) -> float:
+        force = (
+            inputs.feedforward_force
+            + 400.0 * (inputs.desired_actuator_position - inputs.actuator_position)
+            + 20.0 * (inputs.desired_actuator_velocity - inputs.actuator_velocity)
+        )
+        torque, _ = saturation_controller.clip_torque(
+            force, inputs.actuator_velocity, inputs.time
+        )
+        return torque
+
+    saturating_flap_drive_fixture = flap_drive.FlapDrive(
+        wing_indices=(0, 1),
+        transmission=flap_drive.FlapTransmission.identity(),
+        actuator=actuator,
+        actuator_inertia=1e-3,
+        reference=make_sine_flap_reference_fixture(),
+        use_position_lookup=False,
+        actuator_state_holders=[saturation_controller] if list_state_holder else (),
+    )
+
+    return saturating_flap_drive_fixture, saturation_controller
+
+
 def make_flap_driven_aeroelastic_problem_fixture(
     torque_limit: float | None = None,
     num_steps: int = 6,

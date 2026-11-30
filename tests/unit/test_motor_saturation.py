@@ -161,6 +161,69 @@ class TestMotorSaturationController(unittest.TestCase):
         self.assertFalse(info.esc_locked)
         self.assertEqual(info.esc_peak_time_elapsed, 0.0)
 
+    def test_restore_state_repeats_the_same_calls_bit_for_bit(self) -> None:
+        """Test that restoring a saved state and repeating the same calls gives bit for
+        bit the same torques and SaturationInfos, across the controller's lock."""
+        for time in np.arange(0.0, 0.05, 1e-3):
+            self.controller.clip_torque(14.0, 10.0, time)
+        saved = self.controller.save_state()
+        times = np.arange(0.05, 0.2, 1e-3)
+        first = [self.controller.clip_torque(14.0, 10.0, time) for time in times]
+        self.assertTrue(any(info.esc_locked for _, info in first))
+        self.controller.restore_state(saved)
+        second = [self.controller.clip_torque(14.0, 10.0, time) for time in times]
+        for (torque_a, info_a), (torque_b, info_b) in zip(first, second):
+            _assert_same_float(self, torque_b, torque_a)
+            self.assertEqual(info_b, info_a)
+
+    def test_restore_state_goes_back_in_time(self) -> None:
+        """Test that a restored controller evaluates an earlier time as it did then,
+        where without the restore it would treat it as the latest time seen."""
+        before_lock = self.controller.clip_torque(14.0, 10.0, 0.0)
+        saved = self.controller.save_state()
+        for time in np.arange(0.0, 0.12, 1e-4):
+            self.controller.clip_torque(14.0, 10.0, time)
+        late = self.controller.clip_torque(14.0, 10.0, 0.0)
+        self.assertTrue(late[1].esc_locked)
+        self.controller.restore_state(saved)
+        again = self.controller.clip_torque(14.0, 10.0, 0.0)
+        self.assertFalse(again[1].esc_locked)
+        self.assertEqual(again, before_lock)
+
+    def test_saved_state_is_unchanged_by_later_calls(self) -> None:
+        """Test that later calls don't change a saved state."""
+        self.controller.clip_torque(14.0, 10.0, 0.0)
+        saved = self.controller.save_state()
+        copy_of_saved = tuple(saved)
+        for time in np.arange(0.0, 0.12, 1e-4):
+            self.controller.clip_torque(14.0, 10.0, time)
+        self.assertEqual(tuple(saved), copy_of_saved)
+        self.assertNotEqual(self.controller.save_state(), saved)
+
+    def test_fresh_state_round_trips(self) -> None:
+        """Test that a new controller's state (before any call) saves and restores."""
+        saved = self.controller.save_state()
+        self.assertIsNone(saved.motor_bucket[1])
+        self.assertIsNone(saved.last_info)
+        self.controller.clip_torque(14.0, 10.0, 0.3)
+        self.controller.restore_state(saved)
+        self.assertEqual(self.controller.save_state(), saved)
+        self.assertEqual(
+            self.controller.clip_torque(14.0, 10.0, 0.0),
+            _make_controller().clip_torque(14.0, 10.0, 0.0),
+        )
+
+    def test_restore_state_rejects_other_types(self) -> None:
+        """Test that restore_state accepts only a MotorSaturationState."""
+        for bad in (None, (), tuple(self.controller.save_state())):
+            with self.assertRaises(TypeError):
+                self.controller.restore_state(bad)  # type: ignore[arg-type]
+
+    def test_satisfies_actuator_state_holder(self) -> None:
+        """Test that the controller conforms to the FlapDrive's ActuatorStateHolder
+        interface."""
+        self.assertIsInstance(self.controller, ps.flap_drive.ActuatorStateHolder)
+
     def test_max_torque_possible_and_continuous(self) -> None:
         """Test the combined limits."""
         self.assertAlmostEqual(

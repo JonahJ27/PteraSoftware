@@ -944,6 +944,212 @@ class TestFlapDrivenAeroelasticUnsteadyProblem(unittest.TestCase):
             loaded.flap_fluid_torques[0], self.problem.flap_fluid_torques[0]
         )
 
+    def test_save_and_load_with_actuator_state_holders(self) -> None:
+        """Test that a solved problem whose FlapDrive lists a saturation controller in
+        actuator_state_holders saves, and loads with no state holders (they are skipped
+        in the file)."""
+        import tempfile
+        from pathlib import Path
+
+        drive, _ = flap_drive_fixtures.make_saturating_flap_drive_fixture(True)
+        problem = ps.flap_driven_aeroelastic_unsteady_problem.FlapDrivenAeroelasticUnsteadyProblem(
+            movement=flap_drive_fixtures.make_flap_driven_aeroelastic_movement_fixture(),
+            wing_density=0.5,
+            spring_constant_rad=20.0,
+            damping_constant_rad=1.0,
+            flap_drives=[drive],
+        )
+        self._run(problem)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "flap_driven_holders.psz"
+            ps.save(path, problem)
+            loaded: Any = ps.load(path)
+        self.assertEqual(loaded.flap_drives[0].actuator_state_holders, ())
+        npt.assert_allclose(loaded.flap_angles_rad[0], problem.flap_angles_rad[0])
+
+
+class TestFlapAccelerationSamplesWithStatefulActuator(unittest.TestCase):
+    """This is a class with functions to test that _advance_flap_drives samples the flap
+    acceleration from the state the actuator function's state holders had at the start
+    of each time step (FLAP_DRIVE_TODO items 33 and 12)."""
+
+    @staticmethod
+    def _run_and_capture(
+        list_state_holder: bool,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Runs a problem with the saturating drive fixture and returns, for each time
+        step, its sample times, the samples the springs got, and the samples evaluated
+        in time order from the saturation controller's state at the start of the step.
+
+        :param list_state_holder: Whether the drive lists its saturation controller in
+            actuator_state_holders.
+        :return: A list with one (times, samples, expected) tuple per time step.
+        """
+        drive, controller = flap_drive_fixtures.make_saturating_flap_drive_fixture(
+            list_state_holder
+        )
+        problem = ps.flap_driven_aeroelastic_unsteady_problem.FlapDrivenAeroelasticUnsteadyProblem(
+            movement=flap_drive_fixtures.make_flap_driven_aeroelastic_movement_fixture(
+                8
+            ),
+            wing_density=0.5,
+            spring_constant_rad=20.0,
+            damping_constant_rad=1.0,
+            flap_drives=[drive],
+        )
+        module = ps.flap_driven_aeroelastic_unsteady_problem
+        original_solve_ivp = module.solve_ivp
+        original_evaluate = module._evaluate_flap_drive
+        original_make = module._make_interpolated_function
+        latest: dict[str, Any] = {}
+        records: list[tuple[Any, ...]] = []
+
+        def solve_ivp(*args: Any, **kwargs: Any) -> Any:
+            latest["start_state"] = controller.save_state()
+            latest["solution"] = original_solve_ivp(*args, **kwargs)
+            return latest["solution"]
+
+        def evaluate(*args: Any) -> Any:
+            latest["fixed"] = (args[0], *args[4:])
+            return original_evaluate(*args)
+
+        def make(times: np.ndarray, values: np.ndarray) -> Any:
+            records.append(
+                (
+                    np.array(times),
+                    np.array(values),
+                    latest["solution"].sol,
+                    latest["fixed"],
+                    latest["start_state"],
+                )
+            )
+            return original_make(times, values)
+
+        with (
+            mock.patch.object(module, "solve_ivp", solve_ivp),
+            mock.patch.object(module, "_evaluate_flap_drive", evaluate),
+            mock.patch.object(module, "_make_interpolated_function", make),
+        ):
+            solver = ps.aeroelastic_unsteady_ring_vortex_lattice_method.AeroelasticUnsteadyRingVortexLatticeMethodSolver(
+                aeroelastic_unsteady_problem=problem
+            )
+            solver.run(show_progress=False, calculate_streamlines=False)
+
+        # After the run, evaluate each step's samples in time order from its start
+        # state, as _advance_flap_drives does with the state holder listed.
+        captured = []
+        for times, samples, dense, fixed, start_state in records:
+            flap_drive_, fluid_torque, inertia, operating_point = fixed
+            controller.restore_state(start_state)
+            expected = []
+            for time in times:
+                state = dense(time)
+                expected.append(
+                    original_evaluate(
+                        flap_drive_,
+                        float(time),
+                        float(state[0]),
+                        float(state[1]),
+                        fluid_torque,
+                        inertia,
+                        operating_point,
+                    )[1].angleSecondDerivativeXRad_Gs_to_Wn_ixyz
+                )
+            captured.append((times, samples, np.array(expected)))
+        return captured
+
+    def test_samples_use_the_start_of_step_state(self) -> None:
+        """Test that, with the saturation controller listed, every step's samples equal
+        bit for bit the samples evaluated in time order from the controller's state at
+        the start of the step."""
+        captured = self._run_and_capture(list_state_holder=True)
+        self.assertGreater(len(captured), 0)
+        for times, samples, expected in captured:
+            npt.assert_array_equal(samples, expected)
+
+    def test_without_the_state_holder_the_samples_are_wrong(self) -> None:
+        """Test that, without the saturation controller listed, some step's samples
+        differ from the in order samples, which shows that the fixture's allowance runs
+        out within a step and that the test above would catch the error."""
+        captured = self._run_and_capture(list_state_holder=False)
+        largest = max(
+            float(np.max(np.abs(samples - expected)))
+            / max(float(np.max(np.abs(expected))), 1e-300)
+            for _, samples, expected in captured
+        )
+        self.assertGreater(largest, 1e-3)
+
+    def test_state_holders_are_saved_and_restored_around_the_samples(self) -> None:
+        """Test the order of _advance_flap_drives's calls on a state holder: a save
+        before the integration, a save after it, a restore of the first state, the
+        samples in time order, a restore of the second state, and then the evaluation at
+        the end of the step."""
+        log: list[tuple[str, float]] = []
+
+        class Holder:
+            """A state holder that logs its calls, with a counter as its state."""
+
+            def __init__(self) -> None:
+                self.saves = 0
+
+            def save_state(self) -> int:
+                self.saves += 1
+                log.append(("save", float(self.saves)))
+                return self.saves
+
+            def restore_state(self, state: int) -> None:
+                log.append(("restore", float(state)))
+
+        def actuator(inputs: flap_drive.FlapDriveInputs) -> float:
+            log.append(("call", inputs.time))
+            return 0.0
+
+        drive = flap_drive.FlapDrive(
+            wing_indices=(0, 1),
+            transmission=flap_drive.FlapTransmission.identity(),
+            actuator=actuator,
+            actuator_inertia=1e-3,
+            reference=flap_drive_fixtures.make_sine_flap_reference_fixture(),
+            use_position_lookup=False,
+            actuator_state_holders=[Holder()],
+        )
+        problem = ps.flap_driven_aeroelastic_unsteady_problem.FlapDrivenAeroelasticUnsteadyProblem(
+            movement=flap_drive_fixtures.make_flap_driven_aeroelastic_movement_fixture(
+                3
+            ),
+            wing_density=0.5,
+            spring_constant_rad=20.0,
+            damping_constant_rad=1.0,
+            flap_drives=[drive],
+        )
+        log.clear()
+        solver = ps.aeroelastic_unsteady_ring_vortex_lattice_method.AeroelasticUnsteadyRingVortexLatticeMethodSolver(
+            aeroelastic_unsteady_problem=problem
+        )
+        solver.run(show_progress=False, calculate_streamlines=False)
+
+        # Two time steps were advanced (to steps 1 and 2), each with this pattern.
+        dt = flap_drive_fixtures.FIXTURE_DELTA_TIME
+        events = [kind for kind, _ in log]
+        self.assertEqual(events.count("save"), 4)
+        self.assertEqual(events.count("restore"), 4)
+        position = 0
+        for step in range(2):
+            first_save = events.index("save", position)
+            second_save = events.index("save", first_save + 1)
+            self.assertGreater(second_save - first_save, 1)
+            self.assertEqual(log[second_save + 1], ("restore", log[first_save][1]))
+            samples = log[second_save + 2 : second_save + 2 + 100]
+            self.assertTrue(all(kind == "call" for kind, _ in samples))
+            npt.assert_array_equal(
+                [time for _, time in samples],
+                np.linspace(step * dt, (step + 1) * dt, 100),
+            )
+            restore_end = second_save + 2 + 100
+            self.assertEqual(log[restore_end], ("restore", log[second_save][1]))
+            self.assertEqual(log[restore_end + 1], ("call", (step + 1) * dt))
+            position = restore_end + 2
+
 
 class TestFlapDrivenAeroelasticWingMovementStepParameters(unittest.TestCase):
     """This is a class with functions to test the per time step parameters of

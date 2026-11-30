@@ -68,6 +68,26 @@ class SaturationInfo(NamedTuple):
     esc_locked: bool
 
 
+class MotorSaturationState(NamedTuple):
+    """A saved copy of a MotorSaturationController's peak allowance state.
+
+    MotorSaturationController.save_state returns one, and restore_state puts it back. It
+    exists because the controller's peak allowances can't go back in time on their own
+    (see the controller's class docstring), so a caller that needs to evaluate the
+    controller at earlier times again, such as a FlapDrivenAeroelasticUnsteadyProblem
+    sampling a time step after integrating it, saves the state first and restores it.
+
+    It is immutable, so a saved state is never changed by later calls to clip_torque.
+    Each bucket is stored as its four fields, in the order level_reference,
+    time_reference (None before the controller's first call), rate, and lock_end.
+    last_info is the SaturationInfo of the last call, or None before the first one.
+    """
+
+    motor_bucket: tuple[float, float | None, float, float]
+    esc_bucket: tuple[float, float | None, float, float]
+    last_info: SaturationInfo | None
+
+
 class _LeakyBucket:
     """A time stamped record of how much of a peak allowance has been used.
 
@@ -133,7 +153,10 @@ class MotorSaturationController:
     Time never runs backward inside the controller. A time earlier than one already
     seen, as from a retried integrator step, is treated as the latest time seen, so the
     error is at most one integrator step. A trial evaluation at a later time that the
-    integrator then rejects can advance a lock slightly early.
+    integrator then rejects can advance a lock slightly early. To go back in time on
+    purpose, save the state with save_state first and put it back with restore_state, as
+    a FlapDrivenAeroelasticUnsteadyProblem does to sample each time step from the state
+    at its start (list the controller in its FlapDrive's actuator_state_holders).
     """
 
     __slots__ = (
@@ -496,6 +519,63 @@ class MotorSaturationController:
         self._motor_bucket = _LeakyBucket()
         self._esc_bucket = _LeakyBucket()
         self._last_info = None
+
+    def save_state(self) -> MotorSaturationState:
+        """Returns a copy of both peak allowance buckets and the last call's
+        SaturationInfo.
+
+        It exists because the buckets can't go back in time on their own: a caller that
+        evaluates the controller at times earlier than ones it has already seen saves
+        the state first and puts it back with restore_state. See FLAP_DRIVE_TODO item
+        12.
+
+        :return: A MotorSaturationState holding the current state.
+        """
+        return MotorSaturationState(
+            motor_bucket=self._bucket_fields(self._motor_bucket),
+            esc_bucket=self._bucket_fields(self._esc_bucket),
+            last_info=self._last_info,
+        )
+
+    def restore_state(self, state: MotorSaturationState) -> None:
+        """Puts back a state that save_state returned.
+
+        After it, the controller gives bit for bit the same torques and SaturationInfos
+        as it gave after the save_state call that returned the state.
+
+        :param state: A MotorSaturationState from this controller's (or an identical
+            controller's) save_state.
+        :return: None
+        """
+        if not isinstance(state, MotorSaturationState):
+            raise TypeError("state must be a MotorSaturationState from save_state.")
+        for bucket, fields in (
+            (self._motor_bucket, state.motor_bucket),
+            (self._esc_bucket, state.esc_bucket),
+        ):
+            (
+                bucket.level_reference,
+                bucket.time_reference,
+                bucket.rate,
+                bucket.lock_end,
+            ) = fields
+        self._last_info = state.last_info
+
+    @staticmethod
+    def _bucket_fields(
+        bucket: _LeakyBucket,
+    ) -> tuple[float, float | None, float, float]:
+        """Returns a bucket's four fields as a tuple, in MotorSaturationState's order.
+
+        :param bucket: The bucket.
+        :return: A tuple of its level_reference, time_reference, rate, and lock_end.
+        """
+        return (
+            bucket.level_reference,
+            bucket.time_reference,
+            bucket.rate,
+            bucket.lock_end,
+        )
 
     @staticmethod
     def _advance_bucket(

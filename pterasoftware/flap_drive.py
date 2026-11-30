@@ -548,6 +548,34 @@ class Transmission(Protocol):
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 
 
+@runtime_checkable
+class ActuatorStateHolder(Protocol):
+    """The interface of an object that keeps state for a FlapDrive's actuator function,
+    which the FlapDrivenAeroelasticUnsteadyProblem saves and restores.
+
+    **This is an abstract interface, not a class to instantiate,** like Transmission: a
+    class conforms by having these two methods, without inheriting from it.
+    motor_saturation.MotorSaturationController conforms.
+
+    save_state() returns an object holding the current state, which nothing but
+    restore_state reads. restore_state(state) puts back a state that save_state
+    returned, so that later calls give the same results as they would have after that
+    save_state call.
+
+    It exists because the problem evaluates each FlapDrive at times it has already
+    passed: after integrating a time step, it samples the flap acceleration across the
+    step for the torsional springs. An actuator function whose state can't go back in
+    time, such as one using a MotorSaturationController, would otherwise give those
+    samples its end of step state. List such objects in the FlapDrive's
+    actuator_state_holders, and the problem samples each step from the state its
+    integration started from.
+    """
+
+    def save_state(self) -> Any: ...
+
+    def restore_state(self, state: Any) -> None: ...
+
+
 class FlapTransmission:
     """A class used to build a Transmission from functions.
 
@@ -1612,6 +1640,7 @@ class FlapDrive:
         "_feedforward_damping",
         "_feedforward_passive",
         "_feedforward_aerodynamic",
+        "_actuator_state_holders",
     )
 
     def __init__(
@@ -1635,6 +1664,7 @@ class FlapDrive:
         feedforward_aerodynamic: (
             bool | np.bool | Callable[[AerodynamicModelInputs], float]
         ) = True,
+        actuator_state_holders: Sequence[ActuatorStateHolder] = (),
     ) -> None:
         """The initialization method.
 
@@ -1654,7 +1684,8 @@ class FlapDrive:
             times per time step, including at trial points that the integrator then
             rejects, so any state it keeps must depend only on the time it is given and
             must tolerate repeated or slightly earlier times, as the time stamped limits
-            in a MotorSaturationController do.
+            in a MotorSaturationController do. List any object that keeps such state in
+            actuator_state_holders.
         :param actuator_inertia: The actuator's own inertia about its coordinate (kg*m^2
             for a rotary actuator, kg for a linear one). For a motor this is the rotor
             inertia. It must be a non negative number (int or float) and will be
@@ -1753,6 +1784,20 @@ class FlapDrive:
             chosen only sets the controller's feedforward. The torque that acts on the
             Wings is always the true fluid torque given to single_wing_dynamics. The
             default is True.
+        :param actuator_state_holders: A tuple or list of the objects that keep state
+            for the actuator function, such as its MotorSaturationControllers. Each must
+            have save_state and restore_state methods (the ActuatorStateHolder
+            interface). After integrating each time step, the
+            FlapDrivenAeroelasticUnsteadyProblem evaluates the actuator function again
+            at times across the step, to sample the flap acceleration for the torsional
+            springs. It restores these objects to their state at the start of the step
+            first, so the samples see the state they would have had at their own times,
+            and then restores them to their state at the end of the integration. An
+            actuator function whose state can't go back in time, as a
+            MotorSaturationController's can't, gives the samples its end of step state
+            if its state holders aren't listed here: in a step where the motor's peak
+            allowance runs out, every sample is then limited as if it had already run
+            out. The default is (), for an actuator function that keeps no state.
         :return: None
         """
         # Validate the Wings that this drive flaps. Whether those indices exist on the
@@ -1874,6 +1919,25 @@ class FlapDrive:
                 feedforward_aerodynamic, "feedforward_aerodynamic"
             )
 
+        # Store the objects whose state the problem saves and restores around each time
+        # step's acceleration samples (see ActuatorStateHolder).
+        if isinstance(actuator_state_holders, (str, bytes)) or not isinstance(
+            actuator_state_holders, Sequence
+        ):
+            raise TypeError(
+                "actuator_state_holders must be a tuple or list of objects with "
+                "save_state and restore_state methods."
+            )
+        for position, holder in enumerate(actuator_state_holders):
+            if not isinstance(holder, ActuatorStateHolder):
+                raise TypeError(
+                    f"actuator_state_holders[{position}] must have save_state and "
+                    "restore_state methods, as a MotorSaturationController does."
+                )
+        self._actuator_state_holders: tuple[ActuatorStateHolder, ...] = tuple(
+            actuator_state_holders
+        )
+
     # --- Immutable: read only properties ---
     @property
     def wing_indices(self) -> tuple[int, ...]:
@@ -1940,6 +2004,10 @@ class FlapDrive:
         self,
     ) -> bool | Callable[[AerodynamicModelInputs], float]:
         return self._feedforward_aerodynamic
+
+    @property
+    def actuator_state_holders(self) -> tuple[ActuatorStateHolder, ...]:
+        return self._actuator_state_holders
 
     def _equation_of_motion_terms(
         self,

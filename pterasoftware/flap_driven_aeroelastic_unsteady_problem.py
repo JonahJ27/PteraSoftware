@@ -747,6 +747,12 @@ class _FlapDriveCoupling(_FlapDriveCouplingBase):
         Wings' movements, where the parent class reads them, and one new entry in each
         of this problem's flap histories.
 
+        The flap acceleration is sampled after the integration, at times across the
+        interval, so the state of the actuator function's stateful parts (the drive's
+        actuator_state_holders, such as a MotorSaturationController) is put back to
+        where it was when the integration started before sampling, and to where the
+        integration left it afterward.
+
         This function is called in the FlapDrivenAeroelasticUnsteadyProblem and
         FreeFlightFlapDrivenAeroelasticUnsteadyProblem class which uses the same
         coreproblem class
@@ -831,6 +837,13 @@ class _FlapDriveCoupling(_FlapDriveCouplingBase):
                     [state[1], accelerations.actuator_acceleration], dtype=float
                 )
 
+            # Save the state of the actuator function's stateful parts (such as a
+            # MotorSaturationController's peak allowances) as the integration starts, so
+            # the acceleration sampling below can evaluate the interval again from it. A
+            # drive without actuator_state_holders saves nothing here.
+            state_holders = flap_drive.actuator_state_holders
+            start_states = [holder.save_state() for holder in state_holders]
+
             # Integrate across the interval with an adaptive step size. The integrator
             # takes as many internal steps as the actuator's dynamics need, which can be
             # many when the motor saturates or the linkage nears a dead center. The
@@ -849,6 +862,31 @@ class _FlapDriveCoupling(_FlapDriveCouplingBase):
                     f"Integrating flap_drives[{drive_position}] over the time step from "
                     f"{start_time} s to {end_time} s failed: {solution.message}"
                 )
+
+            # Fixed: the samples below are evaluated after the integration has reached
+            # the end of the interval, and an actuator function whose state can't go
+            # back in time (a MotorSaturationController treats an earlier time as the
+            # latest one it has seen) would give every sample its end of interval state.
+            # In an interval where the motor's peak allowance runs out, every sample was
+            # then limited as if it had already run out, and the springs' forcing was
+            # wrong by up to about 140% of its peak (FLAP_DRIVE_TODO item 33). So keep
+            # the state the integration ended with, put back the state it started from,
+            # and evaluate the samples in time order from it, as the integration did.
+            #
+            # So each sample now sees the saturation state at its own time. For example,
+            # if the motor's peak allowance runs out 60% of the way through the interval,
+            # the first 60 samples see the motor's full torque and the last 40 the
+            # clipped torque, as the integration did, where before all 100 saw the
+            # clipped torque. The flap motion itself was never affected, since the
+            # integration always evaluated the actuator in time order; only the springs'
+            # forcing was. The switch is still resolved only to one sample interval
+            # (1 / 99 of the time step), since the springs read the samples by linear
+            # interpolation. In a step where the state doesn't change, the samples are
+            # bit for bit what they were before this fix.
+            end_states = [holder.save_state() for holder in state_holders]
+            for holder, state in zip(state_holders, start_states):
+                holder.restore_state(state)
+
             # Sample the Wings' flap angular acceleration across the interval, for the
             # torsional spring's inertial forcing. The springs need the acceleration at
             # whatever times their own integrator chooses, so it is sampled at evenly
@@ -868,6 +906,12 @@ class _FlapDriveCoupling(_FlapDriveCouplingBase):
                 ],
                 dtype=float,
             )
+
+            # Put back the state the integration ended with, so the evaluation at the
+            # end of the interval and the next interval continue from it, as if the
+            # samples had never been taken.
+            for holder, state in zip(state_holders, end_states):
+                holder.restore_state(state)
 
             # Evaluate the drive once more at the end of the interval, at the
             # integrator's final state, which is the drive's state at the next time

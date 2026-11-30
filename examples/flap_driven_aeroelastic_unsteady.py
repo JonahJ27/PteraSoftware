@@ -559,6 +559,11 @@ for wing_index in range(2):
             wing_flap_inertia=WING_FLAP_INERTIA,
             reference=flap_reference,
             use_position_lookup=True,
+            # The saturation controller keeps state (the motor's peak allowances), so
+            # the problem saves it before each time step and samples the flap
+            # acceleration from it in time order. Without this, the samples see the
+            # state from the end of the time step.
+            actuator_state_holders=[saturation_controller],
         )
     )
 

@@ -607,6 +607,11 @@ for wing_index in main_wing_indices:
             use_position_lookup=True,
             # The UVLM torque, not a blade element theory model.
             feedforward_aerodynamic=True,
+            # The saturation controller keeps state (the motor's peak allowances), so
+            # the problem saves it before each time step and samples the flap
+            # acceleration from it in time order. Without this, the samples see the
+            # state from the end of the time step.
+            actuator_state_holders=[saturation_controller],
         )
     )
 

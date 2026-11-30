@@ -735,6 +735,33 @@ class TestFlapDrive(unittest.TestCase):
         with self.assertRaises(TypeError):
             self._make_drive(actuator=not_callable)
 
+    def test_actuator_state_holders(self) -> None:
+        """Test that actuator_state_holders defaults to an empty tuple and stores a list
+        of holders as a tuple."""
+        self.assertEqual(self.basic_drive.actuator_state_holders, ())
+        holders = [
+            flap_drive_fixtures.make_saturation_controller_fixture(),
+            flap_drive_fixtures.make_saturation_controller_fixture(),
+        ]
+        drive = self._make_drive(actuator_state_holders=holders)
+        self.assertIsInstance(drive.actuator_state_holders, tuple)
+        self.assertEqual(len(drive.actuator_state_holders), 2)
+        for stored, given in zip(drive.actuator_state_holders, holders):
+            self.assertIs(stored, given)
+
+    def test_actuator_state_holders_validation(self) -> None:
+        """Test that actuator_state_holders must be a sequence of objects with
+        save_state and restore_state."""
+        controller = flap_drive_fixtures.make_saturation_controller_fixture()
+        not_sequences: list[Any] = [controller, "ab", None, {controller}]
+        for value in not_sequences:
+            with self.assertRaises(TypeError):
+                self._make_drive(actuator_state_holders=value)
+        not_holders: list[Any] = [[1.0], [controller, object()], [lambda: None]]
+        for value in not_holders:
+            with self.assertRaises(TypeError):
+                self._make_drive(actuator_state_holders=value)
+
     def test_numeric_parameter_validation(self) -> None:
         """Test the ranges of the numeric parameters."""
         self._make_drive(actuator_inertia=0.0)
