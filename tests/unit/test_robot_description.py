@@ -889,5 +889,280 @@ class TestRobotDescriptionSensors(_TemporaryFolderTestCase):
             self.load(overlay_changes={"sensors_path": "missing.json"})
 
 
+class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
+    """This class contains methods for testing the robot's datum, the move that makes it
+    the world origin, its mesh check, and the places reported from it."""
+
+    # A datum on the datum part, which the CAD turns 90 degrees about z in the
+    # airframe's frame: the angles turn it back, so the datum's axes are the airframe's
+    # (FRD), and the offset moves its origin off the part's.
+    DATUM: dict[str, Any] = {
+        "body": "datum_part",
+        "offset_m": [0.002, -0.001, 0.003],
+        "angles_izyx_deg": [0.0, 0.0, -90.0],
+    }
+    DATUM_PART_EULER_DEG = [0.0, 0.0, 90.0]
+
+    # A CAD tool's placement of the whole assembly: moved and turned in its world.
+    CAD_PLACEMENT = ([0.5, -0.2, 0.1], [20.0, -35.0, 60.0])
+
+    def load_with_datum(self, **kwargs: Any) -> robot_description.RobotDescription:
+        """Loads the fixture robot with the datum part, DATUM, its wings, and its
+        sensors, recording the reports' warnings."""
+        options: dict[str, Any] = {
+            "with_wings": True,
+            "sensors": fixtures.SENSORS,
+            "with_datum_part": True,
+            "datum_part_euler_deg": self.DATUM_PART_EULER_DEG,
+            "overlay_changes": {"datum": self.DATUM},
+        }
+        options.update(kwargs)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            return self.load(**options)
+
+    def reload_with_datum(self, **kwargs: Any) -> robot_description.RobotDescription:
+        """Loads as load_with_datum does, in a fresh folder."""
+        shutil.rmtree(self.folder)
+        self.folder.mkdir()
+        return self.load_with_datum(**kwargs)
+
+    @staticmethod
+    def _reference_data(
+        robot: robot_description.RobotDescription,
+    ) -> mujoco.MjData:
+        """Returns the robot's MjData at the reference pose, with its kinematics run."""
+        data = mujoco.MjData(robot.model)
+        mujoco.mj_kinematics(robot.model, data)
+        return data
+
+    def test_without_a_datum_block_it_is_the_base_body(self) -> None:
+        """Test that without a datum block, the datum is the base body's origin and
+        axes, the robot stays where the CAD puts it, and CgP1 from the datum is CgP1
+        from the base body's origin."""
+        robot = self.load()
+        self.assertEqual(robot.datum_body, "airframe")
+        np.testing.assert_array_equal(robot.datumOrigin_part_partOrigin, np.zeros(3))
+        np.testing.assert_array_equal(robot.angles_part_to_datum_izyx, np.zeros(3))
+        # The fixture's airframe sits at the world origin with the world's axes.
+        data = self._reference_data(robot)
+        np.testing.assert_array_equal(data.xpos[robot.model.body("airframe").id], 0.0)
+        np.testing.assert_allclose(
+            robot.cgP1_datum_datum, robot.cgP1_world_worldOrigin, atol=1e-15
+        )
+
+    def test_the_datum_is_the_world_origin(self) -> None:
+        """Test that with a datum block, the ptera_datum site is at the world origin
+        with the world's axes at the reference pose, so CgP1 from the datum is CgP1 in
+        world axes."""
+        robot = self.load_with_datum()
+        data = self._reference_data(robot)
+        site = robot.model.site("ptera_datum").id
+        np.testing.assert_allclose(data.site_xpos[site], np.zeros(3), atol=1e-15)
+        np.testing.assert_allclose(
+            data.site_xmat[site].reshape(3, 3), np.eye(3), atol=1e-15
+        )
+        np.testing.assert_allclose(
+            robot.cgP1_datum_datum, robot.cgP1_world_worldOrigin, atol=1e-15
+        )
+
+    def test_the_move_is_rigid_and_puts_the_datum_where_placed(self) -> None:
+        """Test that the move only shifts the robot by the datum's place: every body's
+        position at the reference pose is its position without a datum block minus the
+        datum's origin there (the datum's axes are the airframe's), and that origin is
+        the datum part's position plus its turn applied to the offset."""
+        unmoved = self.load_with_datum(overlay_changes={})
+        moved = self.reload_with_datum()
+        unmoved_data = self._reference_data(unmoved)
+        moved_data = self._reference_data(moved)
+        # The datum's origin in the unmoved model: the part's position, plus the offset
+        # turned by the part's orientation (90 degrees about z).
+        part_axes = _active_izyx([0.0, 0.0, 90.0])
+        datum_origin = np.array(fixtures.DATUM_PART_POS) + part_axes @ np.array(
+            self.DATUM["offset_m"]
+        )
+        for body_id in range(1, unmoved.model.nbody):
+            with self.subTest(body=unmoved.model.body(body_id).name):
+                np.testing.assert_allclose(
+                    moved_data.xpos[body_id],
+                    unmoved_data.xpos[body_id] - datum_origin,
+                    atol=1e-12,
+                )
+                np.testing.assert_allclose(
+                    moved_data.xmat[body_id], unmoved_data.xmat[body_id], atol=1e-12
+                )
+
+    def test_move_with_a_datum_turned_against_its_base_body(self) -> None:
+        """Test the move on its own, with the datum's axes turned against the base
+        body's (and the base body placed with euler angles, which the move must
+        override): the datum ends at the world origin with the world's axes, and the
+        datum stays where it was on the base body."""
+        spec = mujoco.MjSpec.from_string(
+            '<mujoco><worldbody><body name="base" pos="0.3 -0.1 0.2" '
+            'euler="30 -20 50"><freejoint/>'
+            '<inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>'
+            '<body name="part" pos="0.05 0.02 -0.01" euler="-40 15 70">'
+            '<inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>'
+            '<site name="ptera_datum" pos="0.004 -0.002 0.001" '
+            'euler="10 -25 35"/></body></body></worldbody></mujoco>'
+        )
+
+        def datum_in_base(data: mujoco.MjData) -> np.ndarray:
+            # The datum's pose in the base body's frame, as a (4, 4) transformation.
+            base_axes = data.xmat[1].reshape(3, 3)
+            site_axes = data.site_xmat[0].reshape(3, 3)
+            transform = np.eye(4)
+            transform[:3, :3] = base_axes.T @ site_axes
+            transform[:3, 3] = base_axes.T @ (data.site_xpos[0] - data.xpos[1])
+            return transform
+
+        before_model = spec.compile()
+        before_data = mujoco.MjData(before_model)
+        mujoco.mj_kinematics(before_model, before_data)
+        robot_description._move_world_to_datum(spec, "base", "part")
+        model = spec.compile()
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        np.testing.assert_allclose(data.site_xpos[0], np.zeros(3), atol=1e-14)
+        np.testing.assert_allclose(
+            data.site_xmat[0].reshape(3, 3), np.eye(3), atol=1e-14
+        )
+        np.testing.assert_allclose(
+            datum_in_base(data),
+            datum_in_base(before_data),
+            atol=1e-14,
+        )
+
+    def test_independent_of_the_cad_placement(self) -> None:
+        """Test that with a datum block, moving and turning the whole assembly in the
+        CAD's world changes nothing the loader gives: CgP1, the sensors' places, and
+        every body's pose at the reference pose."""
+        plain = self.load_with_datum()
+        placed = self.reload_with_datum(cad_placement=self.CAD_PLACEMENT)
+        np.testing.assert_allclose(
+            placed.cgP1_world_worldOrigin, plain.cgP1_world_worldOrigin, atol=1e-12
+        )
+        for plain_sensor, placed_sensor in zip(plain.sensors, placed.sensors):
+            np.testing.assert_allclose(
+                placed_sensor.sensorOrigin_datum_datum,
+                plain_sensor.sensorOrigin_datum_datum,
+                atol=1e-12,
+            )
+        plain_data = self._reference_data(plain)
+        placed_data = self._reference_data(placed)
+        np.testing.assert_allclose(placed_data.xpos, plain_data.xpos, atol=1e-12)
+        np.testing.assert_allclose(placed_data.xmat, plain_data.xmat, atol=1e-12)
+
+    def test_a_placed_cad_without_a_datum_raises(self) -> None:
+        """Test that a CAD assembly turned in its world, loaded without a datum block,
+        raises a ValueError: the linkage's directions are read in world axes, which
+        aren't FRD there.
+
+        This is what the datum's move prevents.
+        """
+        with self.assertRaises(ValueError):
+            self.load_with_datum(overlay_changes={}, cad_placement=self.CAD_PLACEMENT)
+
+    def test_sensors_from_the_datum(self) -> None:
+        """Test that each sensor's place from the datum is its place from CgP1 plus
+        CgP1's place from the datum (the datum's axes are the world's)."""
+        robot = self.load_with_datum()
+        for sensor in robot.sensors:
+            with self.subTest(sensor=sensor.name):
+                np.testing.assert_allclose(
+                    sensor.sensorOrigin_datum_datum,
+                    robot.cgP1_datum_datum + sensor.sensorOrigin_world_cgP1,
+                    atol=1e-15,
+                )
+
+    def test_report_is_a_warning_and_a_property(self) -> None:
+        """Test that a datum block makes the datum report a warning, with a line for
+        CgP1, the wing's leading edge root, and each sensor."""
+        with self.assertWarnsRegex(UserWarning, "places from its datum") as context:
+            robot = self.load(
+                with_wings=True,
+                sensors=fixtures.SENSORS,
+                with_datum_part=True,
+                datum_part_euler_deg=self.DATUM_PART_EULER_DEG,
+                overlay_changes={"datum": self.DATUM},
+            )
+        self.assertIn('on "datum_part"', str(context.warning))
+        self.assertEqual(len(robot.datum_report), 2 + len(fixtures.SENSORS))
+        self.assertTrue(robot.datum_report[0].startswith("CgP1"))
+        self.assertTrue(any("leading edge root" in line for line in robot.datum_report))
+        for entry in fixtures.SENSORS:
+            self.assertTrue(
+                any(f'"{entry["name"]}"' in line for line in robot.datum_report)
+            )
+
+    def test_mesh_check_passes_for_the_datum_part(self) -> None:
+        """Test that the mesh check passes, and is reported, for a datum part whose
+        frame matches its shape, also with the assembly placed in the CAD's world."""
+        datum = {
+            "body": "datum_part",
+            "offset_m": [0.0, 0.0, 0.0],
+            "angles_izyx_deg": [0.0, 0.0, 0.0],
+            "mesh_extents_m": fixtures.DATUM_PART_EXTENTS,
+        }
+        for placement in (None, self.CAD_PLACEMENT):
+            with self.subTest(placement=placement):
+                robot = self.reload_with_datum(
+                    datum_part_euler_deg=None,
+                    overlay_changes={"datum": datum},
+                    cad_placement=placement,
+                )
+                self.assertIn("checked", robot.datum_report[0])
+
+    def test_mesh_check_catches_a_wrong_frame(self) -> None:
+        """Test that the mesh check raises a ValueError for a datum part whose frame
+        doesn't match its shape (turned or flipped in the export), for swapped expected
+        reaches, for an offset datum, and for a datum body with no mesh."""
+        datum = {
+            "body": "datum_part",
+            "offset_m": [0.0, 0.0, 0.0],
+            "angles_izyx_deg": [0.0, 0.0, 0.0],
+            "mesh_extents_m": fixtures.DATUM_PART_EXTENTS,
+        }
+        x, y, z = fixtures.DATUM_PART_EXTENTS
+        cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+            ("flipped", datum, {"datum_part_mesh_euler_deg": [180.0, 0.0, 0.0]}),
+            ("turned", datum, {"datum_part_mesh_euler_deg": [0.0, 0.0, 90.0]}),
+            ("swapped", {**datum, "mesh_extents_m": [y, x, z]}, {}),
+            ("offset", {**datum, "offset_m": [0.002, 0.0, 0.0]}, {}),
+            ("no mesh", {**datum, "body": "airframe"}, {}),
+        ]
+        for name, case_datum, fixture_options in cases:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, "mesh"):
+                    self.reload_with_datum(
+                        datum_part_euler_deg=None,
+                        overlay_changes={"datum": case_datum},
+                        **fixture_options,
+                    )
+
+    def test_bad_datums_raise(self) -> None:
+        """Test that a datum on a body that moves relative to the base body, on a
+        missing body, or with a bad placement or tolerance raises a ValueError."""
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({**self.DATUM, "body": "wing"}, "isn't fixed to the base body"),
+            ({**self.DATUM, "body": "no_such_body"}, "no body named"),
+            ({**self.DATUM, "offset_m": [0.0, 0.0]}, "offset_m"),
+            ({**self.DATUM, "angles_izyx_deg": [0.0, float("nan"), 0.0]}, "angles"),
+            ({"offset_m": [0.0] * 3, "angles_izyx_deg": [0.0] * 3}, "body"),
+            (
+                {
+                    **self.DATUM,
+                    "mesh_extents_m": fixtures.DATUM_PART_EXTENTS,
+                    "mesh_tolerance_m": -1.0,
+                },
+                "mesh_tolerance_m",
+            ),
+        ]
+        for datum, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.reload_with_datum(overlay_changes={"datum": datum})
+
+
 if __name__ == "__main__":
     unittest.main()

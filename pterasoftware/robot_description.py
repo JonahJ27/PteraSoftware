@@ -83,12 +83,43 @@ meters per second), both in MuJoCo's world axes (docs/MUJOCO_CONVENTIONS.md give
 map to the Earth axes).
 
 The model's CgP1 marker is computed: the robot's center of mass with every drive's wings
-level (flap angle zero) on the upstroke.
+level (flap angle zero) on the upstroke. It is computed once, on load, and is then a
+fixed point on the airframe. During a run, the robot's real center of mass moves around
+it as the wings flap. CgP1 is the point Ptera Software takes the moments and moment
+coefficients about, so it is kept near the center of mass.
+
+The overlay's optional "datum" block fixes the robot's datum: a point and axes on the
+airframe that the user chooses, which never moves. "body" is the CAD body it is on,
+which must be fixed to the base body (no joint between them). "offset_m" is the position
+of the datum's origin relative to the body's origin, in the body's axes, and
+"angles_izyx_deg" the angles describing the orientation of the datum's axes relative to
+the body's axes (intrinsic zy'x"). Without the block, the datum is the base body's
+origin and axes. The loader adds a site named ptera_datum there, and every load of an
+overlay with the block warns with CgP1, each wing's leading edge root, and each sensor
+relative to the datum (in the datum's axes, with the wings level), so a change to the
+masses or the export shows against a fixed mark.
+
+With a datum block, the loader also moves the whole robot (the base body's pose, which
+its free joint starts from) so that, at the reference pose, the datum's origin is
+MuJoCo's world origin and its axes are the world axes. Every world quantity is then
+measured from the datum, and where the CAD tool puts its own origin, or how it turns the
+assembly, no longer matters. The datum's axes must then be FRD, since they become the
+axes the "cad_axes" entry describes. Without the block, the robot stays where the CAD
+puts it.
+
+The datum block's optional "mesh_extents_m" checks that the datum's body is the part it
+should be, placed as it should be: a list of the farthest reach of the body's mesh
+vertices along the datum's +x, +y, and +z axes, in meters. For a datum part shaped as
+three arms of different lengths along its axes, a turned, flipped, swapped, or offset
+frame changes these reaches. A reach more than "mesh_tolerance_m" (default 0.5 mm) from
+the given one raises a ValueError, as does a datum body with no mesh.
 
 Vector-valued names here follow docs/AXES_POINTS_AND_FRAMES.md, with the informal
 lowercase IDs that _mujoco_crank_linkage_joints.py defines: world (MuJoCo's world axes,
 read at the reference pose), worldOrigin (its origin), and the linkage's points
-gearboxAxis, shoulder, gearboxCrankTip, and wingCrankTip.
+gearboxAxis, shoulder, gearboxCrankTip, and wingCrankTip. This module adds datum (the
+robot's datum's axes, and its origin as a point) and part (a sensor's or the datum's CAD
+body's axes, with partOrigin its origin).
 """
 
 from __future__ import annotations
@@ -132,6 +163,13 @@ _REQUIRED_DRIVE_JOINTS = (
     "wing",
 )
 _OPTIONAL_DRIVE_JOINTS = ("mirrored_wing",)
+
+# The name of the MuJoCo site the loader adds at the robot's datum.
+_DATUM_SITE = "ptera_datum"
+
+# The default tolerance, in meters, of the datum mesh check (the datum block's
+# "mesh_tolerance_m").
+_DATUM_MESH_TOLERANCE = 5e-4
 
 # The MuJoCo sensors each sensor type gets, as (reading, MuJoCo sensor type) pairs, all
 # on the sensor's site. Each MuJoCo sensor is named "<sensor name>_<reading>". See this
@@ -1223,6 +1261,234 @@ def _three_numbers(mapping: dict[str, Any], key: str, where: str) -> np.ndarray:
     return np.array(value, dtype=float)
 
 
+def _site_quat_wxyz(angles_part_to_site_izyx: np.ndarray) -> np.ndarray:
+    """Returns the MuJoCo site quaternion for a site whose axes are given by angles
+    relative to its part's axes.
+
+    It exists because the sensors and the datum are both placed by these angles, and a
+    site's quaternion is the opposite direction of rotation to them, which is easy to
+    get backward.
+
+    :param angles_part_to_site_izyx: A (3,) ndarray of floats representing the angles
+        describing the orientation of the site's axes relative to the part's axes using
+        an intrinsic zy'x" sequence, in degrees.
+    :return: A (4,) ndarray of floats representing the site's quaternion, scalar first.
+    """
+    # The passive rotation from the part's axes to the site's axes.
+    R_pas_part_to_site = _transformations.generate_rot_T(
+        angles_part_to_site_izyx, passive=True, intrinsic=True, order="zyx"
+    )[:3, :3]
+    # A site's orientation is the rotation whose columns are the site's axes in its
+    # body's axes, which is the passive rotation from the site's axes to the part's axes
+    # (the transpose).
+    R_pas_site_to_part = R_pas_part_to_site.T
+    quat_wxyz = np.zeros(4)
+    mujoco.mju_mat2Quat(quat_wxyz, np.ascontiguousarray(R_pas_site_to_part).ravel())
+    return quat_wxyz
+
+
+def _add_datum(
+    spec: mujoco.MjSpec, overlay: dict[str, Any], base_body: str, where: str
+) -> tuple[str, np.ndarray, np.ndarray]:
+    """Adds the robot's datum to a model specification, as the site _DATUM_SITE at its
+    placement.
+
+    It exists because CgP1 is computed from the masses, so it moves when they change,
+    and the CAD's origin can move between exports. The datum is a point and axes the
+    user fixes on the airframe, which the loader reports every place from, so a change
+    to the masses or the export shows as a change against a fixed mark.
+
+    :param spec: The model specification, changed in place.
+    :param overlay: The parsed overlay.
+    :param base_body: The base body, which the datum is on when the overlay has no
+        "datum" block.
+    :param where: Where the overlay came from, for error messages.
+    :return: A tuple of the datum's body, the position of the datum's origin relative to
+        its part's origin (in the part's axes, in meters), and the angles describing the
+        orientation of the datum's axes relative to the part's axes (intrinsic zy'x", in
+        degrees).
+    """
+    # Without a "datum" block, the datum is the base body's origin and axes.
+    if "datum" in overlay:
+        datum_where = f"{where}'s datum"
+        entry = _require(overlay, "datum", dict, where)
+        body_name = str(_require(entry, "body", str, datum_where))
+        datumOrigin_part_partOrigin = _three_numbers(entry, "offset_m", datum_where)
+        angles_part_to_datum_izyx = _three_numbers(
+            entry, "angles_izyx_deg", datum_where
+        )
+    else:
+        body_name = base_body
+        datumOrigin_part_partOrigin = np.zeros(3, dtype=float)
+        angles_part_to_datum_izyx = np.zeros(3, dtype=float)
+
+    # The part must exist, and the site's name must be free.
+    body = spec.body(body_name)
+    if body is None:
+        raise ValueError(f'The CAD export has no body named "{body_name}".')
+    if spec.site(_DATUM_SITE) is not None:
+        raise ValueError(
+            f'The CAD export already has a site named "{_DATUM_SITE}", which the '
+            f"datum needs."
+        )
+
+    # The datum's site, at its placement on its part.
+    body.add_site(
+        name=_DATUM_SITE,
+        pos=datumOrigin_part_partOrigin,
+        quat=_site_quat_wxyz(angles_part_to_datum_izyx),
+    )
+    return body_name, datumOrigin_part_partOrigin, angles_part_to_datum_izyx
+
+
+def _move_world_to_datum(spec: mujoco.MjSpec, base_body: str, datum_body: str) -> None:
+    """Moves the robot so that, at the reference pose, the datum's origin is MuJoCo's
+    world origin and its axes are the world axes.
+
+    It exists because the CAD tool's own origin and the way it turns the assembly are
+    arbitrary, and every world quantity the loader reads (CgP1, the linkage's points,
+    the sensors' places) is measured from them. Moving the base body, which carries the
+    whole robot, makes every such quantity measured from the datum part instead.
+
+    :param spec: The model specification, with the datum's site added, changed in place.
+    :param base_body: The base body, which has the free joint, so its pose is the
+        robot's place in the world.
+    :param datum_body: The datum's body.
+    :return: None
+    """
+    # Compile the model as it is so far and pose it at the reference pose.
+    pose = _ReferencePose(spec)
+    model, data = pose.model, pose.data
+    base_id = model.body(base_body).id
+
+    # The datum must be fixed to the airframe: its body welded to the base body, with no
+    # joint between them, so it doesn't move as the mechanism moves.
+    if model.body_weldid[model.body(datum_body).id] != model.body_weldid[base_id]:
+        raise ValueError(
+            f"The datum's body \"{datum_body}\" isn't fixed to the base body "
+            f'"{base_body}" (a joint is between them), so the datum would move.'
+        )
+
+    # The base body's pose and the datum's, in world axes. A body's xmat and a site's
+    # xmat have their axes as columns, so each is the passive rotation from its own axes
+    # to world axes.
+    R_pas_base_to_world = data.xmat[base_id].reshape(3, 3)
+    baseOrigin_world_worldOrigin = data.xpos[base_id]
+    datum_site_id = model.site(_DATUM_SITE).id
+    R_pas_datum_to_world = data.site_xmat[datum_site_id].reshape(3, 3)
+    datumOrigin_world_worldOrigin = data.site_xpos[datum_site_id]
+
+    # The datum's pose in the base body's frame, which the move keeps fixed: the passive
+    # rotation from the datum's axes to the base body's, and the datum's origin relative
+    # to the base body's origin, in the base body's axes.
+    R_pas_datum_to_base = R_pas_base_to_world.T @ R_pas_datum_to_world
+    datumOrigin_base_baseOrigin = R_pas_base_to_world.T @ (
+        datumOrigin_world_worldOrigin - baseOrigin_world_worldOrigin
+    )
+
+    # The base body's new pose. Its axes must turn the datum's onto the world's:
+    # R_pas_base_to_world_new @ R_pas_datum_to_base = identity, so the new rotation is
+    # R_pas_datum_to_base's transpose. Its origin must put the datum's at the world
+    # origin, where the datum's is the base body's origin plus the datum's offset turned
+    # into world axes, so the new origin is minus that turned offset.
+    R_pas_base_to_world_new = R_pas_datum_to_base.T
+    baseOrigin_world_worldOrigin_new = (
+        -R_pas_base_to_world_new @ datumOrigin_base_baseOrigin
+    )
+
+    # Write it into the base body. Its parent is the world (it has the free joint), so
+    # its pose is in world axes. The orientation is given as a quaternion, and its
+    # alternative orientation type is set to quaternion so an euler or axis angle in the
+    # MJCF doesn't override it.
+    quat_wxyz = np.zeros(4)
+    mujoco.mju_mat2Quat(
+        quat_wxyz, np.ascontiguousarray(R_pas_base_to_world_new).ravel()
+    )
+    base = spec.body(base_body)
+    base.alt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
+    base.quat = quat_wxyz
+    base.pos = baseOrigin_world_worldOrigin_new
+
+
+def _datum_mesh_check(
+    overlay: dict[str, Any], where: str
+) -> tuple[np.ndarray | None, float]:
+    """Returns the datum block's mesh check settings.
+
+    :param overlay: The parsed overlay.
+    :param where: Where the overlay came from, for error messages.
+    :return: A tuple of the expected reaches of the datum body's mesh along the datum's
+        +x, +y, and +z axes (a (3,) ndarray of floats, in meters), or None for no check,
+        and the tolerance, in meters.
+    """
+    entry = overlay.get("datum")
+    if not isinstance(entry, dict) or "mesh_extents_m" not in entry:
+        return None, _DATUM_MESH_TOLERANCE
+    datum_where = f"{where}'s datum"
+    extents_m = _three_numbers(entry, "mesh_extents_m", datum_where)
+    tolerance_m = entry.get("mesh_tolerance_m", _DATUM_MESH_TOLERANCE)
+    if (
+        isinstance(tolerance_m, bool)
+        or not isinstance(tolerance_m, (int, float))
+        or not (np.isfinite(tolerance_m) and tolerance_m > 0.0)
+    ):
+        raise ValueError(
+            f'{datum_where}\'s "mesh_tolerance_m" must be a positive number.'
+        )
+    return extents_m, float(tolerance_m)
+
+
+def _datum_mesh_extents(model: mujoco.MjModel, datum_body: str) -> np.ndarray:
+    """Returns the farthest reach of the datum body's mesh vertices along the datum's
+    +x, +y, and +z axes.
+
+    It exists because the datum part's frame comes from the CAD export, and a turned,
+    flipped, swapped, or offset frame would silently move every place measured from it.
+    The part's own shape (three arms of different lengths along its axes) shows where
+    its axes really are.
+
+    :param model: The compiled model.
+    :param datum_body: The datum's body.
+    :return: A (3,) ndarray of floats representing the reaches, in meters.
+    """
+    body_id = model.body(datum_body).id
+    datum_site_id = model.site(_DATUM_SITE).id
+
+    # The datum's pose in its body's frame: its origin (site_pos) and the passive
+    # rotation from its axes to the body's (from site_quat).
+    datumOrigin_body_bodyOrigin = model.site_pos[datum_site_id]
+    datum_quat_matrix = np.zeros(9)
+    mujoco.mju_quat2Mat(datum_quat_matrix, model.site_quat[datum_site_id])
+    R_pas_datum_to_body = datum_quat_matrix.reshape(3, 3)
+
+    reaches = np.full(3, -np.inf)
+    for geom_id in np.flatnonzero(model.geom_bodyid == body_id):
+        if model.geom_type[geom_id] != mujoco.mjtGeom.mjGEOM_MESH:
+            continue
+        mesh_id = model.geom_dataid[geom_id]
+        start = model.mesh_vertadr[mesh_id]
+        vertices_mesh = model.mesh_vert[start : start + model.mesh_vertnum[mesh_id]]
+        # The compiler re-centers and re-orients each mesh's vertices and folds that
+        # into the geom's pose, so composing the two gives the authored placement: the
+        # vertices in the body's frame, relative to its origin.
+        R_pas_mesh_to_body = np.zeros(9)
+        mujoco.mju_quat2Mat(R_pas_mesh_to_body, model.geom_quat[geom_id])
+        vertices_body = (
+            vertices_mesh @ R_pas_mesh_to_body.reshape(3, 3).T + model.geom_pos[geom_id]
+        )
+        # In the datum's axes, relative to its origin (each row turned by R').
+        vertices_datum = (vertices_body - datumOrigin_body_bodyOrigin) @ (
+            R_pas_datum_to_body
+        )
+        reaches = np.maximum(reaches, vertices_datum.max(axis=0))
+    if not np.all(np.isfinite(reaches)):
+        raise ValueError(
+            f"The datum's body \"{datum_body}\" has no mesh, so its mesh can't be "
+            f"checked."
+        )
+    return np.asarray(reaches, dtype=float)
+
+
 def _add_sensors(
     spec: mujoco.MjSpec, sensors_path: Path
 ) -> list[tuple[str, str, str, np.ndarray, np.ndarray, float, dict[str, str]]]:
@@ -1290,19 +1556,11 @@ def _add_sensors(
         angles_part_to_sensor_izyx = _three_numbers(
             entry, "angles_izyx_deg", entry_where
         )
-        # The passive rotation from the part's axes to the sensor's axes.
-        R_pas_part_to_sensor = _transformations.generate_rot_T(
-            angles_part_to_sensor_izyx, passive=True, intrinsic=True, order="zyx"
-        )[:3, :3]
-        # A site's orientation is the rotation whose columns are the site's axes in its
-        # body's axes, which is the passive rotation from the sensor's axes to the
-        # part's axes (the transpose).
-        R_pas_sensor_to_part = R_pas_part_to_sensor.T
-        quat_wxyz = np.zeros(4)
-        mujoco.mju_mat2Quat(
-            quat_wxyz, np.ascontiguousarray(R_pas_sensor_to_part).ravel()
+        body.add_site(
+            name=name,
+            pos=sensorOrigin_part_partOrigin,
+            quat=_site_quat_wxyz(angles_part_to_sensor_izyx),
         )
-        body.add_site(name=name, pos=sensorOrigin_part_partOrigin, quat=quat_wxyz)
 
         # The type's MuJoCo sensors, all on the site.
         sensor_names = {}
@@ -1451,6 +1709,7 @@ class RobotSensor:
         "_sensor_names",
         "_slices",
         "_sensorOrigin_world_cgP1",
+        "_sensorOrigin_datum_datum",
     )
 
     def __init__(
@@ -1464,6 +1723,7 @@ class RobotSensor:
         sensor_names: dict[str, str],
         model: mujoco.MjModel,
         sensorOrigin_world_cgP1: np.ndarray,
+        sensorOrigin_datum_datum: np.ndarray,
     ) -> None:
         """The initialization method.
 
@@ -1482,6 +1742,9 @@ class RobotSensor:
         :param sensorOrigin_world_cgP1: A (3,) ndarray of floats, the position of the
             sensor's origin relative to CgP1, in MuJoCo's world axes, with the wings
             level, in meters.
+        :param sensorOrigin_datum_datum: A (3,) ndarray of floats, the position of the
+            sensor's origin relative to the robot's datum, in the datum's axes, with the
+            wings level, in meters.
         :return: None
         """
         self._name = name
@@ -1509,6 +1772,8 @@ class RobotSensor:
         }
         self._sensorOrigin_world_cgP1 = np.array(sensorOrigin_world_cgP1, dtype=float)
         self._sensorOrigin_world_cgP1.flags.writeable = False
+        self._sensorOrigin_datum_datum = np.array(sensorOrigin_datum_datum, dtype=float)
+        self._sensorOrigin_datum_datum.flags.writeable = False
 
     def readings(self, data: mujoco.MjData) -> dict[str, np.ndarray]:
         """Returns the sensor's readings from a MjData whose sensors MuJoCo has computed
@@ -1556,6 +1821,10 @@ class RobotSensor:
     def sensorOrigin_world_cgP1(self) -> np.ndarray:
         return self._sensorOrigin_world_cgP1
 
+    @property
+    def sensorOrigin_datum_datum(self) -> np.ndarray:
+        return self._sensorOrigin_datum_datum
+
 
 class RobotDescription:
     """A class used to load a robot's MuJoCo model from its CAD export and Ptera
@@ -1576,6 +1845,11 @@ class RobotDescription:
         "_sensors_path",
         "_sensors",
         "_sensor_report",
+        "_datum_body",
+        "_datumOrigin_part_partOrigin",
+        "_angles_part_to_datum_izyx",
+        "_cgP1_datum_datum",
+        "_datum_report",
     )
 
     def __init__(self, overlay_path: str | Path) -> None:
@@ -1634,6 +1908,17 @@ class RobotDescription:
 
         # Free the base body.
         spec.body(base_body).add_freejoint()
+
+        # The datum, a site at the point and axes the overlay fixes on the airframe.
+        datum_body, datumOrigin_part_partOrigin, angles_part_to_datum_izyx = _add_datum(
+            spec, overlay, base_body, where
+        )
+        datum_mesh_extents_m, datum_mesh_tolerance_m = _datum_mesh_check(overlay, where)
+
+        # With a datum block, move the robot so the datum is the world origin with the
+        # world's axes at the reference pose, before anything is read in world axes.
+        if "datum" in overlay:
+            _move_world_to_datum(spec, base_body, datum_body)
 
         # Each drive: its CrankLinkage, its CAD linkage checked (and snapped) against
         # it.
@@ -1808,6 +2093,62 @@ class RobotDescription:
             axis=0
         ) / masses.sum()
 
+        # The datum mesh check: the datum part's mesh must reach as far along each of
+        # the datum's axes as the overlay says.
+        datum_mesh_line = None
+        if datum_mesh_extents_m is not None:
+            measured_m = _datum_mesh_extents(model, datum_body)
+            if np.any(
+                np.abs(measured_m - datum_mesh_extents_m) > datum_mesh_tolerance_m
+            ):
+                raise ValueError(
+                    f'The datum\'s body "{datum_body}" has its mesh reaching '
+                    f"{_millimeters(measured_m)} mm along the datum's +x, +y, and +z "
+                    f"axes, but the overlay's mesh_extents_m says "
+                    f"{_millimeters(datum_mesh_extents_m)} mm (tolerance "
+                    f"{datum_mesh_tolerance_m * 1e3:.2f} mm). The datum part's frame in "
+                    f"the export is turned, flipped, or moved, or the body isn't the "
+                    f"datum part alone."
+                )
+            datum_mesh_line = (
+                f"datum part mesh reaches {_millimeters(measured_m)} mm along +x, +y, "
+                f"and +z (checked)"
+            )
+
+        # The datum's place in this pose (the wings level): its origin relative to the
+        # world origin, and the passive rotation from its axes to world axes (a site's
+        # xmat has its axes as columns).
+        datum_site_id = model.site(_DATUM_SITE).id
+        datumOrigin_world_worldOrigin = np.array(
+            data.site_xpos[datum_site_id], dtype=float
+        )
+        R_pas_datum_to_world = np.array(
+            data.site_xmat[datum_site_id], dtype=float
+        ).reshape(3, 3)
+
+        def from_datum(point_world_worldOrigin: np.ndarray) -> np.ndarray:
+            # A point's position relative to the datum's origin, in the datum's axes
+            # (the transpose turns world axes into the datum's).
+            return np.asarray(
+                R_pas_datum_to_world.T
+                @ (point_world_worldOrigin - datumOrigin_world_worldOrigin),
+                dtype=float,
+            )
+
+        # CgP1 and each wing's leading edge root (its root body's origin) from the
+        # datum, for the datum report.
+        cgP1_datum_datum = from_datum(cgP1_world_worldOrigin)
+        datum_report = [f"CgP1: {_millimeters(cgP1_datum_datum)} mm"]
+        if datum_mesh_line is not None:
+            datum_report.insert(0, datum_mesh_line)
+        for drive in drives:
+            for joint_key, root_body in drive.wing_root_bodies.items():
+                ler_datum_datum = from_datum(data.xpos[model.body(root_body).id])
+                datum_report.append(
+                    f'drive "{drive.name}" {joint_key} leading edge root '
+                    f'("{root_body}"): {_millimeters(ler_datum_datum)} mm'
+                )
+
         # Each sensor, with its place in the same pose (the wings level), from the world
         # origin and from CgP1, reported on every load so a typo in an offset is seen.
         sensors = []
@@ -1827,6 +2168,11 @@ class RobotDescription:
             sensorOrigin_world_cgP1 = (
                 sensorOrigin_world_worldOrigin - cgP1_world_worldOrigin
             )
+            sensorOrigin_datum_datum = from_datum(sensorOrigin_world_worldOrigin)
+            datum_report.append(
+                f'{sensor_type} "{sensor_name}": '
+                f"{_millimeters(sensorOrigin_datum_datum)} mm"
+            )
             sensors.append(
                 RobotSensor(
                     sensor_name,
@@ -1838,6 +2184,7 @@ class RobotDescription:
                     sensor_names,
                     model,
                     sensorOrigin_world_cgP1,
+                    sensorOrigin_datum_datum,
                 )
             )
             sensor_report.append(
@@ -1853,6 +2200,22 @@ class RobotDescription:
                 stacklevel=2,
             )
 
+        # The datum report, a warning on every load of an overlay with a datum block, so
+        # CgP1 and the parts' places are seen against the fixed mark. Without the block,
+        # the report is only kept as a property.
+        if "datum" in overlay:
+            datum_offset_text = (
+                f"{_millimeters(datumOrigin_part_partOrigin)} mm and "
+                f"{_numbers(angles_part_to_datum_izyx)} deg"
+            )
+            warnings.warn(
+                f'The robot model\'s places from its datum (on "{datum_body}", at '
+                f"{datum_offset_text} from its origin and axes; in the datum's axes, "
+                "with the wings level):\n"
+                + "\n".join(f"  {line}" for line in datum_report),
+                stacklevel=2,
+            )
+
         self._overlay_path = overlay_path
         self._mjcf_path = mjcf_path
         self._base_body = base_body
@@ -1865,6 +2228,18 @@ class RobotDescription:
         self._sensors_path = sensors_path
         self._sensors = tuple(sensors)
         self._sensor_report = tuple(sensor_report)
+        self._datum_body = datum_body
+        self._datumOrigin_part_partOrigin = np.array(
+            datumOrigin_part_partOrigin, dtype=float
+        )
+        self._datumOrigin_part_partOrigin.flags.writeable = False
+        self._angles_part_to_datum_izyx = np.array(
+            angles_part_to_datum_izyx, dtype=float
+        )
+        self._angles_part_to_datum_izyx.flags.writeable = False
+        self._cgP1_datum_datum = cgP1_datum_datum
+        self._cgP1_datum_datum.flags.writeable = False
+        self._datum_report = tuple(datum_report)
 
     # --- Immutable: read only properties ---
     @property
@@ -1906,6 +2281,26 @@ class RobotDescription:
     @property
     def sensors(self) -> tuple[RobotSensor, ...]:
         return self._sensors
+
+    @property
+    def datum_body(self) -> str:
+        return self._datum_body
+
+    @property
+    def datumOrigin_part_partOrigin(self) -> np.ndarray:
+        return self._datumOrigin_part_partOrigin
+
+    @property
+    def angles_part_to_datum_izyx(self) -> np.ndarray:
+        return self._angles_part_to_datum_izyx
+
+    @property
+    def cgP1_datum_datum(self) -> np.ndarray:
+        return self._cgP1_datum_datum
+
+    @property
+    def datum_report(self) -> tuple[str, ...]:
+        return self._datum_report
 
     @property
     def sensor_report(self) -> tuple[str, ...]:

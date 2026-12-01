@@ -65,6 +65,11 @@ SENSORS: list[dict[str, Any]] = [
         "sample_rate_hz": 10,
     },
 ]
+# The datum part: a small part welded to the airframe whose mesh is three arms along its
+# axes, of different lengths (DATUM_PART_EXTENTS, along +x, +y, and +z), so its frame
+# can be checked from its shape.
+DATUM_PART_POS = [0.04, 0.01, -0.02]
+DATUM_PART_EXTENTS = [0.03, 0.02, 0.01]
 OUTBOARD = np.array([0.0, -1.0, 0.0], dtype=float)
 UP = np.array([0.0, 0.0, -1.0], dtype=float)
 
@@ -97,6 +102,10 @@ def write_robot_folder_fixture(
     membrane_source: str = "cad_shape",
     linkage_mass: float = 0.01,
     wing_file_changes: dict[str, dict[str, Any]] | None = None,
+    with_datum_part: bool = False,
+    datum_part_euler_deg: list[float] | None = None,
+    datum_part_mesh_euler_deg: list[float] | None = None,
+    cad_placement: tuple[list[float], list[float]] | None = None,
     sensors: list[dict[str, Any]] | None = None,
 ) -> Path:
     """This method writes a small robot folder and returns its overlay's path.
@@ -125,6 +134,20 @@ def write_robot_folder_fixture(
     :param wing_file_changes: Entries of the wing parameter file's parts to replace, by
         part ("leading_edge" or "membrane"). The default is None.
     :param sensors: The sensors file's "sensors" list, or None for no sensors file. The
+        default is None.
+    :param with_datum_part: Whether the CAD has the datum part, a body named
+        "datum_part" welded to the airframe at DATUM_PART_POS, with a mesh of three arms
+        reaching DATUM_PART_EXTENTS along its +x, +y, and +z axes. The default is False.
+    :param datum_part_euler_deg: The datum part's orientation in the airframe's frame
+        (MJCF euler angles, in degrees), or None for the airframe's axes. The default is
+        None.
+    :param datum_part_mesh_euler_deg: The datum part's mesh's orientation in the datum
+        part's frame (MJCF euler angles, in degrees), or None for the part's axes, as an
+        export with the part's frame turned against its shape would give. The default is
+        None.
+    :param cad_placement: The airframe's position (in meters) and orientation (MJCF
+        euler angles, in degrees) in the CAD's world, as a CAD tool that turns and moves
+        the assembly would export it, or None for the world's origin and axes. The
         default is None.
     :return robot_overlay_fixture: The overlay file's path.
     """
@@ -171,10 +194,35 @@ def write_robot_folder_fixture(
     wing_crank_tip_world = _to_model(model_wing_crank_tip)
     tip_world = _to_model(model_tip)
     mirrored_shoulder_world = _to_model(np.array([-GEARBOX_TO_SHOULDER_Y, 0.0]))
+    # The CAD's placement of the whole assembly.
+    if cad_placement is None:
+        airframe_pose = 'pos="0 0 0"'
+    else:
+        airframe_pose = (
+            f'pos="{_vector(cad_placement[0])}" euler="{_vector(cad_placement[1])}"'
+        )
+    # The datum part, and its mesh asset.
+    asset = ""
+    datum_part = ""
+    if with_datum_part:
+        asset = (
+            '<asset><mesh name="datum_part_mesh" vertex="0 0 0 '
+            f"{DATUM_PART_EXTENTS[0]} 0 0 0 {DATUM_PART_EXTENTS[1]} 0 "
+            f'0 0 {DATUM_PART_EXTENTS[2]}"/></asset>'
+        )
+        datum_part = (
+            f'<body name="datum_part" pos="{_vector(DATUM_PART_POS)}" '
+            f'euler="{_vector(datum_part_euler_deg or [0.0, 0.0, 0.0])}">'
+            '<inertial pos="0 0 0" mass="0.002" diaginertia="1e-8 1e-8 1e-8"/>'
+            '<geom type="mesh" mesh="datum_part_mesh" '
+            f'euler="{_vector(datum_part_mesh_euler_deg or [0.0, 0.0, 0.0])}"/>'
+            "</body>"
+        )
     xml = (
-        '<mujoco model="test_robot"><worldbody>'
-        '<body name="airframe" pos="0 0 0">'
+        f'<mujoco model="test_robot">{asset}<worldbody>'
+        f'<body name="airframe" {airframe_pose}>'
         f"{inertial}"
+        f"{datum_part}"
         '<geom name="airframe_box" type="box" size="0.05 0.02 0.01" mass="0.2"/>'
         f'<body name="gearbox_crank" pos="{_vector(GEARBOX_AXIS)}">'
         f"{linkage_inertial}"

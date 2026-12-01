@@ -836,8 +836,10 @@ These read-only properties expose the named force components defined in [Axes, P
 | `RobotDescription` | `base_body` | `str` | The body with the free joint |
 | `RobotDescription` | `model` | `mujoco.MjModel` | The compiled model. MuJoCo's `MjModel` is mutable, so callers changing it (for example `opt.gravity`) change it for every user of this description |
 | `RobotDescription` | `drives` | `tuple[RobotDrive, ...]` | One per overlay drive |
-| `RobotDescription` | `snaps`, `mass_report`, `sensor_report` | `tuple[str, ...]` | The load's warnings, kept |
-| `RobotDescription` | `cgP1_world_worldOrigin` | `np.ndarray` | Read-only, (3,) |
+| `RobotDescription` | `snaps`, `mass_report`, `sensor_report`, `datum_report` | `tuple[str, ...]` | The load's warnings, kept |
+| `RobotDescription` | `cgP1_world_worldOrigin`, `cgP1_datum_datum` | `np.ndarray` | Read-only, (3,) |
+| `RobotDescription` | `datum_body` | `str` | The body the datum is on |
+| `RobotDescription` | `datumOrigin_part_partOrigin`, `angles_part_to_datum_izyx` | `np.ndarray` | Read-only, (3,) |
 | `RobotDescription` | `sensors_path` | `Path \| None` | The sensors file, if any |
 | `RobotDescription` | `sensors` | `tuple[RobotSensor, ...]` | One per sensors file entry |
 | `RobotDrive` | `name`, `side` | `str` | |
@@ -848,7 +850,7 @@ These read-only properties expose the named force components defined in [Axes, P
 | `RobotDrive` | `level_gearbox_crank_joint_angle_rad` | `float` | |
 | `RobotDrive` | `rotor_joint` | `str \| None` | The rotor hinge's name, if the drive has a rotor block |
 | `RobotSensor` | `name`, `type`, `body` | `str` | |
-| `RobotSensor` | `sensorOrigin_part_partOrigin`, `angles_part_to_sensor_izyx`, `sensorOrigin_world_cgP1` | `np.ndarray` | Read-only, (3,) |
+| `RobotSensor` | `sensorOrigin_part_partOrigin`, `angles_part_to_sensor_izyx`, `sensorOrigin_world_cgP1`, `sensorOrigin_datum_datum` | `np.ndarray` | Read-only, (3,) |
 | `RobotSensor` | `sample_rate_hz` | `float` | |
 | `RobotSensor` | `sensor_names` | `dict[str, str]` | Returns a copy |
 | `RobotSensor` | `_slices` | `dict[str, slice]` | Private slot with no property: where each reading is in `MjData.sensordata` |
