@@ -31,7 +31,23 @@
         "motor_body": "A2303-T-motor_1",
         "gearbox_body": "20-1R_2stage_1",
         "direction": 1
-      }
+      },
+      "wings": [
+        {
+          "joint": "wing",
+          "parameters_path": "faav_small_wing_mujoco.json",
+          "root_body": "Wing-Roots-Rod-Sleeve_2",
+          "leading_edge": {"body": "Wing-Roots-Rod-Sleeve_2", "mass_source": "cad_shape"},
+          "membrane": {"body": "W3-Radial-Large-Left_1", "mass_source": "cad_shape"}
+        },
+        {
+          "joint": "mirrored_wing",
+          "parameters_path": "faav_small_wing_mujoco.json",
+          "root_body": "Wing-Roots-Rod-Sleeve_1",
+          "leading_edge": {"body": "Wing-Roots-Rod-Sleeve_1", "mass_source": "cad_shape"},
+          "membrane": {"body": "W3-Radial-Large-Right_1", "mass_source": "cad_shape"}
+        }
+      ]
     }
   ]
 }
