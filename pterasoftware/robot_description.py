@@ -1,5 +1,6 @@
-"""Contains the RobotDescription, RobotDrive, and RobotSensor classes, which load a
-robot's MuJoCo model from its CAD export and Ptera Software's overlay.
+"""Contains the RobotDescription, RobotDrive, RobotSensor, and RobotSensorNoise classes,
+which load a robot's MuJoCo model from its CAD export and Ptera Software's overlay, and
+add its sensors' noise.
 
 A robot's folder (for example, robots/faav/) holds its CAD export (an MJCF file, with
 its meshes), Ptera Software's overlay (a JSON file that names the parts of the export
@@ -82,6 +83,24 @@ origin, in meters) and its framelinvel (its velocity observed from the world fra
 meters per second), both in MuJoCo's world axes (docs/MUJOCO_CONVENTIONS.md gives their
 map to the Earth axes).
 
+A sensor's optional "noise" block gives its noise, all off (zero) unless given, which
+RobotSensorNoise adds to the readings during a run from a seeded random generator, so
+runs repeat. An IMU's keys are the white noise densities from its datasheet,
+"gyro_noise_density_rad_s_per_sqrt_hz" and
+"accelerometer_noise_density_m_s2_per_sqrt_hz" (each sample's standard deviation is the
+density times the square root of the sample rate), the standard deviations of the
+constant biases drawn once per run, "gyro_bias_std_rad_s" and
+"accelerometer_bias_std_m_s2", and the bias random walks (bias instability),
+"gyro_bias_random_walk_rad_s_per_sqrt_s" and
+"accelerometer_bias_random_walk_m_s2_per_sqrt_s" (each sample's step is the random walk
+times the square root of the sample period). Each is one number, the same on all three
+axes. Its framequat stays noiseless, since a real IMU doesn't measure its orientation
+(it is there to check an attitude filter against). A GPS's keys are lists of three
+numbers, one per MuJoCo world axis: "position_noise_std_m" and "velocity_noise_std_m_s"
+(each sample's standard deviations) and "position_bias_std_m" (the standard deviations
+of a constant position bias drawn once per run). An unknown key raises a ValueError, so
+a typo isn't silently ignored.
+
 The model's CgP1 marker is computed: the robot's center of mass with every drive's wings
 level (flap angle zero) on the upstroke. It is computed once, on load, and is then a
 fixed point on the airframe. During a run, the robot's real center of mass moves around
@@ -124,6 +143,7 @@ body's axes, with partOrigin its origin).
 
 from __future__ import annotations
 
+import copy
 import json
 import warnings
 from pathlib import Path
@@ -163,6 +183,24 @@ _REQUIRED_DRIVE_JOINTS = (
     "wing",
 )
 _OPTIONAL_DRIVE_JOINTS = ("mirrored_wing",)
+
+# The keys each sensor type's noise block may have, and how many numbers each takes (1
+# for one number on all three axes, 3 for one per axis). See this module's docstring.
+_SENSOR_NOISE_KEYS = {
+    "imu": {
+        "gyro_noise_density_rad_s_per_sqrt_hz": 1,
+        "gyro_bias_std_rad_s": 1,
+        "gyro_bias_random_walk_rad_s_per_sqrt_s": 1,
+        "accelerometer_noise_density_m_s2_per_sqrt_hz": 1,
+        "accelerometer_bias_std_m_s2": 1,
+        "accelerometer_bias_random_walk_m_s2_per_sqrt_s": 1,
+    },
+    "gps": {
+        "position_noise_std_m": 3,
+        "position_bias_std_m": 3,
+        "velocity_noise_std_m_s": 3,
+    },
+}
 
 # The name of the MuJoCo site the loader adds at the robot's datum.
 _DATUM_SITE = "ptera_datum"
@@ -1489,9 +1527,74 @@ def _datum_mesh_extents(model: mujoco.MjModel, datum_body: str) -> np.ndarray:
     return np.asarray(reaches, dtype=float)
 
 
-def _add_sensors(
-    spec: mujoco.MjSpec, sensors_path: Path
-) -> list[tuple[str, str, str, np.ndarray, np.ndarray, float, dict[str, str]]]:
+def _sensor_noise(
+    entry: dict[str, Any], sensor_type: str, where: str
+) -> dict[str, float | np.ndarray] | None:
+    """Returns a sensor's noise parameters from its sensors file entry.
+
+    It exists because each type has its own noise keys, and a misspelled key would
+    otherwise leave that noise silently off.
+
+    :param entry: The sensor's entry in the sensors file.
+    :param sensor_type: The sensor's type, "imu" or "gps".
+    :param where: Where the entry came from, for error messages.
+    :return: The parameters given, by key (a float for a key taking one number, and a
+        read only (3,) ndarray of floats for a key taking three), or None if the entry
+        has no noise block.
+    """
+    if "noise" not in entry:
+        return None
+    noise_where = f"{where}'s noise"
+    block = _require(entry, "noise", dict, where)
+    allowed = _SENSOR_NOISE_KEYS[sensor_type]
+
+    # Every key must be one of the type's (or a description).
+    for key in block:
+        if key != "description" and key not in allowed:
+            raise ValueError(
+                f'{noise_where} has an unknown key "{key}". A {sensor_type}\'s keys '
+                f'are {", ".join(allowed)}.'
+            )
+
+    # Each given value: one non negative number, or a list of three.
+    parameters: dict[str, float | np.ndarray] = {}
+    for key, size in allowed.items():
+        if key not in block:
+            continue
+        if size == 1:
+            value = block[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not (np.isfinite(value) and value >= 0.0)
+            ):
+                raise ValueError(
+                    f'{noise_where}\'s "{key}" must be a non negative number.'
+                )
+            parameters[key] = float(value)
+        else:
+            values = _three_numbers(block, key, noise_where)
+            if np.any(values < 0.0):
+                raise ValueError(
+                    f'{noise_where}\'s "{key}" must be three non negative numbers.'
+                )
+            values.flags.writeable = False
+            parameters[key] = values
+    return parameters
+
+
+def _add_sensors(spec: mujoco.MjSpec, sensors_path: Path) -> list[
+    tuple[
+        str,
+        str,
+        str,
+        np.ndarray,
+        np.ndarray,
+        float,
+        dict[str, str],
+        dict[str, float | np.ndarray] | None,
+    ]
+]:
     """Adds a sensors file's sensors to a model specification: a site for each at its
     placement, and its type's MuJoCo sensors on that site.
 
@@ -1504,8 +1607,8 @@ def _add_sensors(
     :return: For each sensor, its name, its type, its body, the position of its origin
         relative to its part's origin (in the part's axes, in meters), the angles
         describing the orientation of its axes relative to the part's axes (intrinsic
-        zy'x", in degrees), its sample rate (in hertz), and its MuJoCo sensors' names by
-        reading.
+        zy'x", in degrees), its sample rate (in hertz), its MuJoCo sensors' names by
+        reading, and its noise parameters (or None).
     """
     sensors_file = _read_json(sensors_path, "sensors file")
     where = f"The sensors file {sensors_path}"
@@ -1587,6 +1690,7 @@ def _add_sensors(
                 angles_part_to_sensor_izyx,
                 float(sample_rate_hz),
                 sensor_names,
+                _sensor_noise(entry, sensor_type, entry_where),
             )
         )
     return sensors
@@ -1710,6 +1814,7 @@ class RobotSensor:
         "_slices",
         "_sensorOrigin_world_cgP1",
         "_sensorOrigin_datum_datum",
+        "_noise_parameters",
     )
 
     def __init__(
@@ -1724,6 +1829,7 @@ class RobotSensor:
         model: mujoco.MjModel,
         sensorOrigin_world_cgP1: np.ndarray,
         sensorOrigin_datum_datum: np.ndarray,
+        noise_parameters: dict[str, float | np.ndarray] | None = None,
     ) -> None:
         """The initialization method.
 
@@ -1745,6 +1851,8 @@ class RobotSensor:
         :param sensorOrigin_datum_datum: A (3,) ndarray of floats, the position of the
             sensor's origin relative to the robot's datum, in the datum's axes, with the
             wings level, in meters.
+        :param noise_parameters: Its noise block's parameters, by key (see this module's
+            docstring), or None for no noise block. The default is None.
         :return: None
         """
         self._name = name
@@ -1774,6 +1882,9 @@ class RobotSensor:
         self._sensorOrigin_world_cgP1.flags.writeable = False
         self._sensorOrigin_datum_datum = np.array(sensorOrigin_datum_datum, dtype=float)
         self._sensorOrigin_datum_datum.flags.writeable = False
+        self._noise_parameters = (
+            None if noise_parameters is None else dict(noise_parameters)
+        )
 
     def readings(self, data: mujoco.MjData) -> dict[str, np.ndarray]:
         """Returns the sensor's readings from a MjData whose sensors MuJoCo has computed
@@ -1824,6 +1935,171 @@ class RobotSensor:
     @property
     def sensorOrigin_datum_datum(self) -> np.ndarray:
         return self._sensorOrigin_datum_datum
+
+    @property
+    def noise_parameters(self) -> dict[str, float | np.ndarray] | None:
+        return None if self._noise_parameters is None else dict(self._noise_parameters)
+
+
+class RobotSensorNoise:
+    """A class used to add noise to one sensor's readings during a run: white noise, a
+    constant bias, and, for an IMU, a random walk bias, from its sensors file's noise
+    block.
+
+    It exists because a simulated controller should work from what the robot measures,
+    not from the true state. RobotSensor is immutable and holds the noise's parameters;
+    this class holds one run's random state (its generator, the constant biases it drew,
+    and the random walk biases so far), which save_state and restore_state let a
+    coupling trial rewind along with the MuJoCo state. Each call to apply is one sample,
+    at the sensor's sample rate.
+
+    The readings that get noise: an IMU's gyro and accelerometer (its framequat stays
+    noiseless), and a GPS's framepos and framelinvel. A sensor without a noise block
+    gets none, so apply returns copies of the true readings.
+    """
+
+    __slots__ = (
+        "_sensor",
+        "_generator",
+        "_models",
+        "_constant_biases",
+        "_random_walk_biases",
+    )
+
+    def __init__(self, sensor: RobotSensor, seed: int) -> None:
+        """The initialization method.
+
+        :param sensor: The sensor whose readings get the noise.
+        :param seed: The random generator's seed (an int), so a run repeats exactly.
+        :return: None
+        """
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError("seed must be an int.")
+        self._sensor = sensor
+        parameters = sensor.noise_parameters or {}
+        sample_period_s = 1.0 / sensor.sample_rate_hz
+
+        def one_number(key: str) -> np.ndarray:
+            # A key taking one number, the same on all three axes (zero if not given).
+            return np.full(3, float(parameters.get(key, 0.0)))
+
+        def three_numbers(key: str) -> np.ndarray:
+            # A key taking one number per axis (zeros if not given).
+            return np.array(parameters.get(key, np.zeros(3)), dtype=float)
+
+        # For each reading that gets noise: each sample's white noise standard
+        # deviation, the constant bias's standard deviation, and the random walk's
+        # standard deviation per sample, each (3,).
+        models: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        if sensor.type == "imu":
+            for reading, unit in (("gyro", "rad_s"), ("accelerometer", "m_s2")):
+                # White noise: a density (per square root hertz) times the square root
+                # of the sample rate gives each sample's standard deviation.
+                white = one_number(f"{reading}_noise_density_{unit}_per_sqrt_hz") * (
+                    np.sqrt(sensor.sample_rate_hz)
+                )
+                constant = one_number(f"{reading}_bias_std_{unit}")
+                # A random walk (per square root second) times the square root of the
+                # sample period gives each sample's step's standard deviation.
+                walk = one_number(f"{reading}_bias_random_walk_{unit}_per_sqrt_s") * (
+                    np.sqrt(sample_period_s)
+                )
+                models[reading] = (white, constant, walk)
+        else:
+            models["framepos"] = (
+                three_numbers("position_noise_std_m"),
+                three_numbers("position_bias_std_m"),
+                np.zeros(3),
+            )
+            models["framelinvel"] = (
+                three_numbers("velocity_noise_std_m_s"),
+                np.zeros(3),
+                np.zeros(3),
+            )
+        self._models = models
+
+        # The generator, and the run's constant biases, drawn once, in the readings'
+        # order so a seed always gives the same biases.
+        self._generator = np.random.default_rng(seed)
+        self._constant_biases = {
+            reading: self._generator.normal(0.0, constant)
+            for reading, (_, constant, _) in models.items()
+        }
+        # The random walk biases start at zero.
+        self._random_walk_biases = {reading: np.zeros(3) for reading in models}
+
+    def apply(self, readings: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Returns one sample of the sensor's readings with its noise added, and steps
+        its random walk biases.
+
+        :param readings: The true readings, by name, as RobotSensor.readings gives them.
+            They aren't changed.
+        :return: The noisy readings (new arrays), by name. Readings without noise are
+            copies of the true ones.
+        """
+        noisy = {name: np.array(value, dtype=float) for name, value in readings.items()}
+        for reading, (white, _, walk) in self._models.items():
+            if reading not in noisy:
+                raise ValueError(
+                    f'The readings have no "{reading}", which sensor '
+                    f'"{self._sensor.name}" adds noise to.'
+                )
+            # The true reading, plus the constant bias, plus the random walk bias so
+            # far, plus this sample's white noise.
+            noisy[reading] = (
+                noisy[reading]
+                + self._constant_biases[reading]
+                + self._random_walk_biases[reading]
+                + self._generator.normal(0.0, white)
+            )
+            # The random walk bias steps once per sample, after it is used.
+            self._random_walk_biases[reading] = self._random_walk_biases[
+                reading
+            ] + self._generator.normal(0.0, walk)
+        return noisy
+
+    def save_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Returns the noise's random state, for restore_state.
+
+        :return: A tuple of the generator's state and copies of the random walk biases.
+        """
+        return (
+            copy.deepcopy(dict(self._generator.bit_generator.state)),
+            {
+                reading: bias.copy()
+                for reading, bias in self._random_walk_biases.items()
+            },
+        )
+
+    def restore_state(
+        self, state: tuple[dict[str, Any], dict[str, np.ndarray]]
+    ) -> None:
+        """Puts back a random state from save_state, so the next samples repeat.
+
+        :param state: The state save_state returned.
+        :return: None
+        """
+        generator_state, random_walk_biases = state
+        self._generator.bit_generator.state = copy.deepcopy(generator_state)
+        self._random_walk_biases = {
+            reading: np.array(bias, dtype=float)
+            for reading, bias in random_walk_biases.items()
+        }
+
+    # --- Read only properties (copies, so the state can't be changed through them) ---
+    @property
+    def sensor(self) -> RobotSensor:
+        return self._sensor
+
+    @property
+    def constant_biases(self) -> dict[str, np.ndarray]:
+        return {reading: bias.copy() for reading, bias in self._constant_biases.items()}
+
+    @property
+    def random_walk_biases(self) -> dict[str, np.ndarray]:
+        return {
+            reading: bias.copy() for reading, bias in self._random_walk_biases.items()
+        }
 
 
 class RobotDescription:
@@ -2025,7 +2301,16 @@ class RobotDescription:
         # The sensors, if the overlay has a sensors file.
         sensors_path = None
         sensor_inputs: list[
-            tuple[str, str, str, np.ndarray, np.ndarray, float, dict[str, str]]
+            tuple[
+                str,
+                str,
+                str,
+                np.ndarray,
+                np.ndarray,
+                float,
+                dict[str, str],
+                dict[str, float | np.ndarray] | None,
+            ]
         ] = []
         if "sensors_path" in overlay:
             sensors_path = folder / str(_require(overlay, "sensors_path", str, where))
@@ -2161,6 +2446,7 @@ class RobotDescription:
             angles_part_to_sensor_izyx,
             sample_rate_hz,
             sensor_names,
+            noise_parameters,
         ) in sensor_inputs:
             sensorOrigin_world_worldOrigin = np.array(
                 data.site_xpos[model.site(sensor_name).id], dtype=float
@@ -2185,6 +2471,7 @@ class RobotDescription:
                     model,
                     sensorOrigin_world_cgP1,
                     sensorOrigin_datum_datum,
+                    noise_parameters,
                 )
             )
             sensor_report.append(

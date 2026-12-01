@@ -127,7 +127,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `operating_point.py`: `OperatingPoint` class
     - `output.py`: Visualization and results processing
     - `problems.py`: `SteadyProblem` and `UnsteadyProblem` classes
-    - `robot_description.py`: `RobotDescription`, `RobotDrive`, and `RobotSensor` classes, which load a robot's multibody MuJoCo model from its CAD export and Ptera Software's overlay (the exact linkages, the rotors, the wing masses, CgP1, and the sensors)
+    - `robot_description.py`: `RobotDescription`, `RobotDrive`, `RobotSensor`, and `RobotSensorNoise` classes, which load a robot's multibody MuJoCo model from its CAD export and Ptera Software's overlay (the exact linkages, the rotors, the wing masses, CgP1, the datum, and the sensors) and add the sensors' noise
     - `steady_horseshoe_vortex_lattice_method.py`: Steady horseshoe VLM solver
     - `steady_ring_vortex_lattice_method.py`: Steady ring VLM solver
     - `trim.py`: Trim analysis functionality

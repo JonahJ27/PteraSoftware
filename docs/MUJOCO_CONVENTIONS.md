@@ -218,6 +218,8 @@ The sensors file (the overlay's `"sensors_path"`) places each sensor on a CAD bo
 
 `RobotSensor.readings(data)` returns them from a `MjData` whose sensors MuJoCo has computed.
 
+Noise is Ptera Software's, not MuJoCo's: MuJoCo's sensor `noise` attribute is only stored, never applied. A sensor's optional `"noise"` block in the sensors file gives white noise, a constant bias drawn once per run, and, for an IMU, a random walk bias; `RobotSensorNoise(sensor, seed).apply(readings)` adds them to one sample, from a seeded generator, so runs repeat. An IMU's white noise is given as its datasheet's density, and each sample's standard deviation is the density times the square root of the sample rate; its random walk's step per sample is the random walk times the square root of the sample period. Its `framequat` stays noiseless (a real IMU doesn't measure its orientation; it is there to check an attitude filter against). A GPS's noise and bias are per MuJoCo world axis. The robot module's docstring lists the keys.
+
 ### Planned: A Z Up World
 
 Stage 3 makes MuJoCo's world axes their own stated axis system, x north, y west, z up (the Earth axes turned 180 degrees about north, so `R_pas_E_to_world` is diag(1, -1, -1)), in place of today's "world axes are Earth axes", so MuJoCo's viewer, floor, and default gravity see z up. Every world axes quantity above and in `MuJoCoModel` (the free joint's position, linear velocity, and orientation, `xmat`, `xfrc_applied`, gravity, the GPS readings, the IMU's `framequat`, and the render poses) will then pass through that map, while body and sensor axes quantities (the free joint's angular velocity, the gyro, the accelerometer, and the joint angles) won't. This document will state the map when it lands.

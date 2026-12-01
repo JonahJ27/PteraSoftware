@@ -21,6 +21,7 @@ This document describes the consistent pattern of immutability and lazy caching 
 - `MuJoCoModel`
 - `Approximations`
 - `RobotDescription`, `RobotDrive`, and `RobotSensor`
+- `RobotSensorNoise` (mutable: one run's sensor noise state)
 - `MuJoCoCrankLinkageJoints`
 - `RobotDynamics`
 
@@ -854,6 +855,19 @@ These read-only properties expose the named force components defined in [Axes, P
 | `RobotSensor` | `sample_rate_hz` | `float` | |
 | `RobotSensor` | `sensor_names` | `dict[str, str]` | Returns a copy |
 | `RobotSensor` | `_slices` | `dict[str, slice]` | Private slot with no property: where each reading is in `MjData.sensordata` |
+| `RobotSensor` | `noise_parameters` | `dict[str, float \| np.ndarray] \| None` | The sensors file's noise block, by key. Returns a copy; its arrays are read-only |
+
+## `RobotSensorNoise` Class (`robot_description.py`)
+
+`RobotSensorNoise` adds one sensor's noise during a run. It is mutable by design: it holds one run's random state, which changes with every sample and which a coupling trial rewinds with `save_state` and `restore_state` along with the MuJoCo state. Its sensor and its noise parameters stay in the immutable `RobotSensor`.
+
+| Attribute | Type | Mutability | Notes |
+|-----------|------|------------|-------|
+| `sensor` | `RobotSensor` | Immutable | |
+| `_models` | `dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]` | Immutable | Private: each noisy reading's white noise, constant bias, and random walk standard deviations per sample |
+| `constant_biases` | `dict[str, np.ndarray]` | Immutable after `__init__` | Drawn once per run; returns copies |
+| `_generator` | `np.random.Generator` | Mutable | Private: seeded, advanced by every `apply`; saved and restored |
+| `random_walk_biases` | `dict[str, np.ndarray]` | Mutable | Stepped by every `apply`; saved and restored; returns copies |
 
 ---
 

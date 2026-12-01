@@ -1164,5 +1164,309 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
                     self.reload_with_datum(overlay_changes={"datum": datum})
 
 
+class TestRobotSensorNoise(_TemporaryFolderTestCase):
+    """This class contains methods for testing the sensors' noise: its parameters from
+    the sensors file, and RobotSensorNoise's white noise, constant biases, random walk
+    biases, seeding, and save and restore, against their statistics."""
+
+    # The number of samples the statistics use, and their relative tolerance (about six
+    # standard errors of a standard deviation estimated from this many samples).
+    SAMPLES = 20000
+    TOLERANCE = 0.03
+
+    def load_with_noise(
+        self, imu_noise: dict[str, Any] | None, gps_noise: dict[str, Any] | None
+    ) -> robot_description.RobotDescription:
+        """Loads the fixture robot with its sensors, the airframe IMU and the GPS given
+        these noise blocks (None for none)."""
+        sensors = [dict(entry) for entry in fixtures.SENSORS]
+        for entry in sensors:
+            if entry["name"] == "imu" and imu_noise is not None:
+                entry["noise"] = imu_noise
+            if entry["name"] == "gps" and gps_noise is not None:
+                entry["noise"] = gps_noise
+        shutil.rmtree(self.folder)
+        self.folder.mkdir()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            return self.load(sensors=sensors)
+
+    @staticmethod
+    def _sensor(
+        robot: robot_description.RobotDescription, name: str
+    ) -> robot_description.RobotSensor:
+        """Returns the robot's sensor with this name."""
+        return next(sensor for sensor in robot.sensors if sensor.name == name)
+
+    @staticmethod
+    def _imu_truth() -> dict[str, np.ndarray]:
+        """Returns a set of true IMU readings."""
+        return {
+            "gyro": np.array([0.1, -0.2, 0.3]),
+            "accelerometer": np.array([0.0, 0.0, -9.80665]),
+            "framequat": np.array([1.0, 0.0, 0.0, 0.0]),
+        }
+
+    @staticmethod
+    def _gps_truth() -> dict[str, np.ndarray]:
+        """Returns a set of true GPS readings."""
+        return {
+            "framepos": np.array([10.0, -5.0, 2.0]),
+            "framelinvel": np.array([3.0, 0.5, -0.1]),
+        }
+
+    def _samples(
+        self,
+        noise: robot_description.RobotSensorNoise,
+        truth: dict[str, np.ndarray],
+        reading: str,
+    ) -> np.ndarray:
+        """Returns SAMPLES samples of one reading's error (noisy minus true)."""
+        return np.array(
+            [noise.apply(truth)[reading] - truth[reading] for _ in range(self.SAMPLES)]
+        )
+
+    def test_without_a_noise_block_readings_are_unchanged(self) -> None:
+        """Test that a sensor without a noise block has no noise parameters and gets
+        copies of its true readings."""
+        robot = self.load_with_noise(None, None)
+        sensor = self._sensor(robot, "imu")
+        self.assertIsNone(sensor.noise_parameters)
+        noise = robot_description.RobotSensorNoise(sensor, seed=1)
+        truth = self._imu_truth()
+        noisy = noise.apply(truth)
+        for reading, value in truth.items():
+            np.testing.assert_array_equal(noisy[reading], value)
+            self.assertIsNot(noisy[reading], value)
+
+    def test_imu_white_noise_has_the_density_times_root_rate(self) -> None:
+        """Test that an IMU's white noise has zero mean and a standard deviation per
+        sample of the density times the square root of the sample rate, on each axis,
+        and that its framequat stays noiseless."""
+        gyro_density, accelerometer_density = 0.002, 0.0015
+        robot = self.load_with_noise(
+            {
+                "gyro_noise_density_rad_s_per_sqrt_hz": gyro_density,
+                "accelerometer_noise_density_m_s2_per_sqrt_hz": accelerometer_density,
+            },
+            None,
+        )
+        sensor = self._sensor(robot, "imu")
+        root_rate = np.sqrt(sensor.sample_rate_hz)
+        truth = self._imu_truth()
+        for reading, density in (
+            ("gyro", gyro_density),
+            ("accelerometer", accelerometer_density),
+        ):
+            with self.subTest(reading=reading):
+                noise = robot_description.RobotSensorNoise(sensor, seed=7)
+                errors = self._samples(noise, truth, reading)
+                expected = density * root_rate
+                np.testing.assert_allclose(
+                    errors.std(axis=0), expected, rtol=self.TOLERANCE
+                )
+                np.testing.assert_allclose(
+                    errors.mean(axis=0),
+                    0.0,
+                    atol=6.0 * expected / np.sqrt(self.SAMPLES),
+                )
+        noise = robot_description.RobotSensorNoise(sensor, seed=7)
+        np.testing.assert_array_equal(
+            noise.apply(truth)["framequat"], truth["framequat"]
+        )
+
+    def test_constant_bias_is_drawn_once_per_run(self) -> None:
+        """Test that a constant bias stays the same for every sample of a run, and that
+        across runs (seeds) it has the given standard deviation."""
+        bias_std = 0.05
+        robot = self.load_with_noise({"gyro_bias_std_rad_s": bias_std}, None)
+        sensor = self._sensor(robot, "imu")
+        truth = self._imu_truth()
+        noise = robot_description.RobotSensorNoise(sensor, seed=3)
+        bias = noise.constant_biases["gyro"]
+        for _ in range(20):
+            np.testing.assert_allclose(
+                noise.apply(truth)["gyro"] - truth["gyro"], bias, atol=1e-15
+            )
+        biases = np.array(
+            [
+                robot_description.RobotSensorNoise(sensor, seed=seed).constant_biases[
+                    "gyro"
+                ]
+                for seed in range(self.SAMPLES // 4)
+            ]
+        )
+        np.testing.assert_allclose(
+            biases.std(axis=0), bias_std, rtol=2 * self.TOLERANCE
+        )
+
+    def test_random_walk_steps_with_the_root_period(self) -> None:
+        """Test that a random walk bias starts at zero and steps once per sample with a
+        standard deviation of the random walk times the square root of the sample
+        period, and that random_walk_biases is the walk so far."""
+        walk = 0.004
+        robot = self.load_with_noise(
+            {"accelerometer_bias_random_walk_m_s2_per_sqrt_s": walk}, None
+        )
+        sensor = self._sensor(robot, "imu")
+        truth = self._imu_truth()
+        noise = robot_description.RobotSensorNoise(sensor, seed=11)
+        errors = self._samples(noise, truth, "accelerometer")
+        # The first sample has no walk yet.
+        np.testing.assert_array_equal(errors[0], np.zeros(3))
+        steps = np.diff(errors, axis=0)
+        np.testing.assert_allclose(
+            steps.std(axis=0),
+            walk * np.sqrt(1.0 / sensor.sample_rate_hz),
+            rtol=self.TOLERANCE,
+        )
+        # random_walk_biases is the walk so far: the next sample's error, exactly.
+        walk_so_far = noise.random_walk_biases["accelerometer"]
+        np.testing.assert_allclose(
+            noise.apply(truth)["accelerometer"] - truth["accelerometer"],
+            walk_so_far,
+            rtol=0.0,
+            atol=1e-12,
+        )
+        # The gyro has no random walk.
+        np.testing.assert_array_equal(noise.random_walk_biases["gyro"], 0.0)
+
+    def test_gps_noise_and_bias_per_axis(self) -> None:
+        """Test that a GPS's position and velocity white noise and its constant position
+        bias have the given standard deviation on each axis."""
+        position_std = np.array([0.5, 0.7, 1.5])
+        velocity_std = np.array([0.05, 0.08, 0.2])
+        bias_std = np.array([1.0, 2.0, 3.0])
+        robot = self.load_with_noise(
+            None,
+            {
+                "position_noise_std_m": position_std.tolist(),
+                "velocity_noise_std_m_s": velocity_std.tolist(),
+                "position_bias_std_m": bias_std.tolist(),
+            },
+        )
+        sensor = self._sensor(robot, "gps")
+        truth = self._gps_truth()
+        noise = robot_description.RobotSensorNoise(sensor, seed=5)
+        position_errors = self._samples(noise, truth, "framepos")
+        # The white noise, about the run's constant bias.
+        np.testing.assert_allclose(
+            (position_errors - noise.constant_biases["framepos"]).std(axis=0),
+            position_std,
+            rtol=self.TOLERANCE,
+        )
+        noise = robot_description.RobotSensorNoise(sensor, seed=5)
+        np.testing.assert_allclose(
+            self._samples(noise, truth, "framelinvel").std(axis=0),
+            velocity_std,
+            rtol=self.TOLERANCE,
+        )
+        np.testing.assert_array_equal(noise.constant_biases["framelinvel"], 0.0)
+        biases = np.array(
+            [
+                robot_description.RobotSensorNoise(sensor, seed=seed).constant_biases[
+                    "framepos"
+                ]
+                for seed in range(self.SAMPLES // 4)
+            ]
+        )
+        np.testing.assert_allclose(
+            biases.std(axis=0), bias_std, rtol=2 * self.TOLERANCE
+        )
+
+    def test_seeds_repeat_and_differ(self) -> None:
+        """Test that the same seed repeats a run exactly, another seed doesn't, and a
+        seed that isn't an int raises a TypeError."""
+        robot = self.load_with_noise(
+            {
+                "gyro_noise_density_rad_s_per_sqrt_hz": 0.002,
+                "gyro_bias_std_rad_s": 0.01,
+                "gyro_bias_random_walk_rad_s_per_sqrt_s": 0.001,
+            },
+            None,
+        )
+        sensor = self._sensor(robot, "imu")
+        truth = self._imu_truth()
+
+        def run(seed: int) -> np.ndarray:
+            noise = robot_description.RobotSensorNoise(sensor, seed=seed)
+            return np.array([noise.apply(truth)["gyro"] for _ in range(50)])
+
+        np.testing.assert_array_equal(run(42), run(42))
+        self.assertFalse(np.array_equal(run(42), run(43)))
+        for seed in (1.0, True, None):
+            with self.subTest(seed=seed):
+                with self.assertRaises(TypeError):
+                    robot_description.RobotSensorNoise(
+                        sensor, seed=seed  # type: ignore[arg-type]
+                    )
+
+    def test_save_and_restore_repeat_the_samples(self) -> None:
+        """Test that restoring a saved state repeats the samples after it bit for bit,
+        random walk included, as a coupling trial's rewind needs."""
+        robot = self.load_with_noise(
+            {
+                "gyro_noise_density_rad_s_per_sqrt_hz": 0.002,
+                "gyro_bias_random_walk_rad_s_per_sqrt_s": 0.001,
+                "accelerometer_noise_density_m_s2_per_sqrt_hz": 0.001,
+            },
+            None,
+        )
+        sensor = self._sensor(robot, "imu")
+        truth = self._imu_truth()
+        noise = robot_description.RobotSensorNoise(sensor, seed=9)
+        for _ in range(10):
+            noise.apply(truth)
+        state = noise.save_state()
+        first = [noise.apply(truth) for _ in range(5)]
+        noise.restore_state(state)
+        second = [noise.apply(truth) for _ in range(5)]
+        for a, b in zip(first, second):
+            for reading in a:
+                np.testing.assert_array_equal(a[reading], b[reading])
+
+    def test_apply_leaves_the_true_readings_alone(self) -> None:
+        """Test that apply doesn't change the readings it's given."""
+        robot = self.load_with_noise({"gyro_bias_std_rad_s": 0.1}, None)
+        noise = robot_description.RobotSensorNoise(self._sensor(robot, "imu"), seed=2)
+        truth = self._imu_truth()
+        before = {reading: value.copy() for reading, value in truth.items()}
+        noise.apply(truth)
+        for reading in truth:
+            np.testing.assert_array_equal(truth[reading], before[reading])
+
+    def test_bad_noise_blocks_raise(self) -> None:
+        """Test that an unknown key, another type's key, and bad values raise a
+        ValueError."""
+        cases: list[tuple[dict[str, Any] | None, dict[str, Any] | None, str]] = [
+            ({"gyro_noise_density": 0.1}, None, "unknown key"),
+            ({"position_noise_std_m": [1.0, 1.0, 1.0]}, None, "unknown key"),
+            (None, {"gyro_bias_std_rad_s": 0.1}, "unknown key"),
+            ({"gyro_bias_std_rad_s": -0.1}, None, "non negative"),
+            ({"gyro_bias_std_rad_s": True}, None, "non negative"),
+            ({"gyro_bias_std_rad_s": float("nan")}, None, "non negative"),
+            ({"gyro_bias_std_rad_s": [0.1, 0.1, 0.1]}, None, "non negative"),
+            (None, {"position_noise_std_m": [1.0, 1.0]}, "3 finite numbers"),
+            (None, {"position_noise_std_m": [1.0, -1.0, 1.0]}, "non negative"),
+        ]
+        for imu_noise, gps_noise, message in cases:
+            with self.subTest(imu=imu_noise, gps=gps_noise):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.load_with_noise(imu_noise, gps_noise)
+
+    def test_noise_parameters_are_read_only(self) -> None:
+        """Test that the noise parameters can't be changed through the property."""
+        robot = self.load_with_noise(None, {"position_noise_std_m": [1.0, 2.0, 3.0]})
+        sensor = self._sensor(robot, "gps")
+        parameters = sensor.noise_parameters
+        assert parameters is not None
+        parameters["position_noise_std_m"] = np.zeros(3)
+        values = sensor.noise_parameters
+        assert values is not None
+        np.testing.assert_array_equal(values["position_noise_std_m"], [1.0, 2.0, 3.0])
+        with self.assertRaises(ValueError):
+            values["position_noise_std_m"][0] = 0.0  # type: ignore[index]
+
+
 if __name__ == "__main__":
     unittest.main()
