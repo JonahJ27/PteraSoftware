@@ -33,6 +33,15 @@ class TestLazyModuleImports(unittest.TestCase):
         self.assertIsNotNone(module)
         self.assertEqual(module.__name__, "pterasoftware.convergence")
 
+    def test_lazy_module_import_robot_description(self) -> None:
+        """Accessing robot_description module should trigger lazy import.
+
+        :return: None
+        """
+        module = ps.robot_description
+        self.assertIsNotNone(module)
+        self.assertEqual(module.__name__, "pterasoftware.robot_description")
+
     def test_lazy_module_import_output(self) -> None:
         """Accessing output module should trigger lazy import.
 

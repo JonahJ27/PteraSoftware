@@ -191,11 +191,12 @@ class MuJoCoCrankLinkageJoints:
             (in world axes) of the CrankLinkage's flap plane's y axis: outboard, toward
             the driven wing's tip, at the reference pose. It must be perpendicular to
             the gearbox crank hinge's axis. For the FAAV, whose linkage drives the left
-            wing, in FRD world axes, it is (0.0, -1.0, 0.0).
+            wing, in world axes that are FRD body axes (see
+            docs/AXES_POINTS_AND_FRAMES.md), it is (0.0, -1.0, 0.0).
         :param up_direction: A (3,) ndarray of floats representing the direction (in
             world axes) of the CrankLinkage's flap plane's z axis: up. It must be
             perpendicular to the gearbox crank hinge's axis and to outboard_direction.
-            For the FAAV, in FRD world axes, it is (0.0, 0.0, -1.0).
+            For the FAAV, in world axes that are FRD body axes, it is (0.0, 0.0, -1.0).
         :param mirrored_wing_joint: The name of the mirrored wing's hinge, driven
             through a 1:1 gear mesh, or None if there is no mirrored wing. The default
             is None.

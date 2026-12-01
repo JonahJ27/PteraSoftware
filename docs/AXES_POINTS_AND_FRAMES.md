@@ -148,6 +148,7 @@ The standard abbreviations and names are given below for reference. See the sect
     2. +y: Towards the right of the `Airplane`
     3. +z: Towards the bottom of the `Airplane`
 * Right-handed
+* Abbreviated FRD (front, right, down), after its three basis directions. A MuJoCo robot model's overlay names its CAD's design axes this way (`"cad_axes": "FRD"`, see `pterasoftware/robot_description.py`), meaning the CAD's axes point the same directions as body axes.
 * Ownership: `Airplane`
 * Local reference examples
     * Text: ...in body axes...

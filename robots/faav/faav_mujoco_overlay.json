@@ -1,0 +1,31 @@
+{
+  "description": "Ptera Software's overlay for the FAAV's MuJoCo robot model. It names the parts of the Fusion 360 export (cad/FAAV-Assembly.xml, not in version control) that the model uses, and says what Ptera Software adds to the export: the joints it welds, the soft equality constraints it removes (the exact linkage replaces them), and each drive (a motor and crank linkage) with its parameter files and the CAD joints of its mechanism.",
+  "format_version": 1,
+  "mjcf_path": "cad/FAAV-Assembly.xml",
+  "cad_axes": "FRD",
+  "base_body": "Carbon-Frame-Bottom_1",
+  "removed_equalities": ["loop_crank_rod"],
+  "welded_joints": [
+    "Inverted-V-Tail-Assembly-30_1__Revolute-4",
+    "Inverted-V-Tail-Assembly-30_1__Revolute-5",
+    "Inverted-V-Tail-Assembly-30_1__Revolute-13",
+    "Inverted-V-Tail-Assembly-30_1__Revolute-15",
+    "Inverted-V-Tail-Assembly-30_1__Revolute-20",
+    "Inverted-V-Tail-Assembly-30_1__Revolute-21"
+  ],
+  "drives": [
+    {
+      "name": "flap",
+      "side": "left",
+      "crank_linkage_path": "faav_crank_linkage.json",
+      "powertrain_path": "faav_at2303_1500kv_powertrain.json",
+      "joints": {
+        "gearbox_crank": "Revolute-25",
+        "link_on_wing_crank": "Crank-Rod_1__Revolute-4",
+        "link_on_gearbox_crank": "Crank-Rod_1__Revolute-3",
+        "wing": "Revolute-117",
+        "mirrored_wing": "Revolute-56"
+      }
+    }
+  ]
+}

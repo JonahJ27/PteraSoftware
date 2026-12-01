@@ -1,0 +1,817 @@
+"""Contains the RobotDescription and RobotDrive classes, which load a robot's MuJoCo
+model from its CAD export and Ptera Software's overlay.
+
+A robot's folder (for example, robots/faav/) holds its CAD export (an MJCF file, with
+its meshes) and Ptera Software's overlay, a JSON file that names the parts of the export
+the model uses and says what Ptera Software adds to it. The export stays exactly as the
+CAD tool writes it, so a re-export changes nothing else. RobotDescription reads both and
+builds the model:
+
+- It removes the soft equality constraints the overlay lists, since each drive's linkage
+is made exact instead (see MuJoCoCrankLinkageJoints). - It welds the joints the overlay
+lists, at their CAD pose, by removing them. - It frees the base body, with a free joint.
+- For each drive (a motor and crank linkage): it builds the drive's CrankLinkage from
+its   crank linkage file and powertrain file, checks the CAD's linkage against it, and
+builds   the drive's MuJoCoCrankLinkageJoints.
+
+The CAD's linkage must match its crank linkage file. A dimension that differs by 1
+micrometer or more raises a ValueError naming it, since the file is the source of the
+linkage's geometry and the CAD should be corrected, or the file. A smaller difference is
+the export's own float precision: the loader moves the link's bodies by that much so
+every dimension is exactly the file's (the linkage then stays exact to round off), and
+warns, listing what it moved.
+
+The overlay's format (format_version 1), with paths relative to the overlay
+file:
+
+- "format_version": 1.
+- "mjcf_path": the CAD export's MJCF file.
+- "cad_axes": the CAD's design axes, which must be "FRD", the abbreviation for body axes
+(front, right, down) defined in docs/AXES_POINTS_AND_FRAMES.md (x forward, y right, z down,
+the same directions as Ptera Software's body axes).
+- "base_body": the name of the body the free joint goes on (the airframe).
+- "removed_equalities": the names of the export's equality constraints to remove.
+- "welded_joints": the names of the joints to weld at their CAD pose.
+- "drives": a list, one entry per motor and crank linkage, each with:
+- "name": the drive's name.
+- "side": "left" or "right", the side of the wing its linkage drives. It sets the
+CrankLinkage's outboard direction (-y or +y in body axes; up is -z for both).
+- "crank_linkage_path": the crank linkage file.
+- "powertrain_path": the powertrain file (its gearbox's gear_ratio is used).
+- "joints": the CAD's joint names for "gearbox_crank", "link_on_wing_crank",
+"link_on_gearbox_crank", and "wing", and optionally "mirrored_wing" (a wing driven
+through a 1:1 gear mesh).
+
+Vector-valued names here follow docs/AXES_POINTS_AND_FRAMES.md, with the informal
+lowercase IDs that _mujoco_crank_linkage_joints.py defines: world (MuJoCo's world axes,
+read at the reference pose), worldOrigin (its origin), and the linkage's points
+gearboxAxis, shoulder, gearboxCrankTip, and wingCrankTip.
+"""
+
+from __future__ import annotations
+
+import json
+import warnings
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+
+from . import _mujoco_crank_linkage_joints
+from . import crank_linkage as crank_linkage_mod
+
+# The overlay format this module reads.
+_FORMAT_VERSION = 1
+
+# The linkage differences, in meters, at and above which the CAD and the crank linkage
+# file count as describing different linkages (a ValueError). Smaller differences are
+# the export's float precision, and are snapped to the file's.
+_SNAP_LIMIT = 1e-6
+
+# The linkage differences, in meters, below which the CAD and the crank linkage file
+# count as equal (round off), so nothing is moved or reported.
+_ROUND_OFF = 1e-12
+
+# The CrankLinkage's outboard direction for each side, and its up direction, in body
+# axes (FRD, as docs/AXES_POINTS_AND_FRAMES.md abbreviates them).
+_OUTBOARD_DIRECTIONS = {
+    "left": np.array([0.0, -1.0, 0.0], dtype=float),
+    "right": np.array([0.0, 1.0, 0.0], dtype=float),
+}
+_UP_DIRECTION = np.array([0.0, 0.0, -1.0], dtype=float)
+
+# The keys each drive's "joints" must name, and the one it may name.
+_REQUIRED_DRIVE_JOINTS = (
+    "gearbox_crank",
+    "link_on_wing_crank",
+    "link_on_gearbox_crank",
+    "wing",
+)
+_OPTIONAL_DRIVE_JOINTS = ("mirrored_wing",)
+
+
+def _read_json(path: Path, what: str) -> dict[str, Any]:
+    """Returns a JSON file's top level object.
+
+    :param path: The file's path.
+    :param what: What the file is, for error messages.
+    :return: The parsed dict.
+    """
+    if not path.is_file():
+        raise ValueError(f"The {what} {path} doesn't exist.")
+    contents = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(contents, dict):
+        raise ValueError(f"The {what} {path} must hold a JSON object.")
+    return contents
+
+
+def _require(
+    mapping: dict[str, Any], key: str, kind: type | tuple[type, ...], where: str
+) -> Any:
+    """Returns a required entry of a parsed JSON object, checked for its type.
+
+    :param mapping: The parsed JSON object.
+    :param key: The entry's key.
+    :param kind: The type (or types) the entry must have.
+    :param where: Where the object came from, for error messages.
+    :return: The entry.
+    """
+    if key not in mapping:
+        raise ValueError(f'{where} has no "{key}".')
+    value = mapping[key]
+    if not isinstance(value, kind):
+        raise ValueError(
+            f'{where}\'s "{key}" has the wrong type ({type(value).__name__}).'
+        )
+    return value
+
+
+def _crank_linkage_from_files(
+    crank_linkage_path: Path, powertrain_path: Path
+) -> crank_linkage_mod.CrankLinkage:
+    """Returns a CrankLinkage built from a crank linkage file and a powertrain file.
+
+    It exists because the robot model's loader needs the same CrankLinkage the flap
+    driven examples build, from the same files, and those examples build it inline.
+
+    :param crank_linkage_path: The crank linkage file (its dimensions and wing crank
+        angle offset).
+    :param powertrain_path: The powertrain file (its gearbox's gear_ratio).
+    :return: The CrankLinkage.
+    """
+    crank_file = _read_json(crank_linkage_path, "crank linkage file")
+    powertrain_file = _read_json(powertrain_path, "powertrain file")
+    where = f"The crank linkage file {crank_linkage_path}"
+    gearbox = _require(
+        powertrain_file, "gearbox", dict, f"The powertrain file {powertrain_path}"
+    )
+    return crank_linkage_mod.CrankLinkage(
+        gearbox_to_shoulder_y=_require(
+            crank_file, "gearbox_to_shoulder_y_m", (int, float), where
+        ),
+        gearbox_to_shoulder_z=_require(
+            crank_file, "gearbox_to_shoulder_z_m", (int, float), where
+        ),
+        wing_crank_length=_require(
+            crank_file, "wing_crank_length_m", (int, float), where
+        ),
+        wing_crank_angle_offset_rad=np.deg2rad(
+            _require(crank_file, "wing_crank_angle_offset_deg", (int, float), where)
+        ),
+        gearbox_crank_length=_require(
+            crank_file, "gearbox_crank_length_m", (int, float), where
+        ),
+        linkage_length=_require(crank_file, "linkage_length_m", (int, float), where),
+        gear_ratio=_require(
+            gearbox,
+            "gear_ratio",
+            (int, float),
+            f"The powertrain file {powertrain_path}'s gearbox",
+        ),
+    )
+
+
+class _ReferencePose:
+    """A compiled MjSpec, read at its reference pose, with a way to move its bodies.
+
+    It exists because snapping a linkage moves bodies one step at a time, and each step
+    needs the pose the previous one left.
+    """
+
+    __slots__ = ("spec", "model", "data")
+
+    def __init__(self, spec: mujoco.MjSpec) -> None:
+        """The initialization method.
+
+        :param spec: The MjSpec to compile and read.
+        :return: None
+        """
+        self.spec = spec
+        self.model = spec.compile()
+        self.data = mujoco.MjData(self.model)
+        # Forward kinematics at qpos0, the reference pose.
+        mujoco.mj_kinematics(self.model, self.data)
+
+    def anchor_world_worldOrigin(self, joint: str) -> np.ndarray:
+        """Returns a joint's anchor (in world axes, relative to the world origin).
+
+        :param joint: The joint's name.
+        :return: A (3,) ndarray of floats representing the anchor, in meters.
+        """
+        return np.asarray(
+            self.data.xanchor[self.model.joint(joint).id], dtype=float
+        ).copy()
+
+    def body_of(self, joint: str) -> str:
+        """Returns the name of the body a joint moves.
+
+        :param joint: The joint's name.
+        :return: The body's name.
+        """
+        return str(
+            self.model.body(self.model.jnt_bodyid[self.model.joint(joint).id]).name
+        )
+
+    def moved(
+        self,
+        body_name: str,
+        R_act_world: np.ndarray,
+        about_world_worldOrigin: np.ndarray,
+        translation_world: np.ndarray,
+    ) -> _ReferencePose:
+        """Moves a body (and so its subtree) rigidly, and returns the new pose.
+
+        :param body_name: The body's name.
+        :param R_act_world: A (3,3) ndarray of floats representing the active rotation
+            to apply, in world axes.
+        :param about_world_worldOrigin: A (3,) ndarray of floats representing the point
+            the rotation is about (in world axes, relative to the world origin), in
+            meters.
+        :param translation_world: A (3,) ndarray of floats representing the translation
+            to apply after the rotation (in world axes), in meters.
+        :return: The _ReferencePose of the recompiled spec.
+        """
+        model, data = self.model, self.data
+        # The body's index in the compiled model, and its parent body's. A body's
+        # position and orientation in the MJCF are relative to its parent, so the
+        # parent's pose is needed to write the moved body back.
+        body_id = model.body(body_name).id
+        parent_id = model.body_parentid[body_id]
+        # The parent's orientation (the passive rotation from its axes to world axes,
+        # MuJoCo's xmat) and position (MuJoCo's xpos), at the reference pose.
+        R_pas_parent_to_world = data.xmat[parent_id].reshape(3, 3)
+        parentOrigin_world_worldOrigin = data.xpos[parent_id]
+        # The body's new origin in world axes: its current origin's offset from the
+        # pivot point, turned by the rotation, put back at the pivot, then translated.
+        newBodyOrigin_world_worldOrigin = (
+            about_world_worldOrigin
+            + R_act_world @ (data.xpos[body_id] - about_world_worldOrigin)
+            + translation_world
+        )
+        # The body's new orientation in world axes: its current orientation (the passive
+        # rotation from its axes to world axes) turned by the rotation. A translation
+        # doesn't change orientation.
+        R_pas_body_to_world = R_act_world @ data.xmat[body_id].reshape(3, 3)
+        # The spec's entry for the body, which is what gets edited and recompiled.
+        body = self.spec.body(body_name)
+        # The new position relative to the parent, in the parent's axes, as the MJCF
+        # holds it: the offset from the parent's origin, turned from world axes into the
+        # parent's axes (the transpose of the parent's passive rotation).
+        body.pos = R_pas_parent_to_world.T @ (
+            newBodyOrigin_world_worldOrigin - parentOrigin_world_worldOrigin
+        )
+        # The new orientation relative to the parent: the passive rotation from the
+        # body's axes to the parent's axes (body to world, then world to parent),
+        # converted to the scalar first quaternion the MJCF holds.
+        quat = np.zeros(4, dtype=float)
+        mujoco.mju_mat2Quat(
+            quat, (R_pas_parent_to_world.T @ R_pas_body_to_world).flatten()
+        )
+        # The export orients bodies with euler angles, which take precedence over quat,
+        # so switch the body to quat.
+        body.alt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
+        body.quat = quat
+        # Recompile, so the next move reads the pose this one left. The body's subtree
+        # moves with it, since its children are placed relative to it.
+        return _ReferencePose(self.spec)
+
+
+def _snap_linkage(
+    spec: mujoco.MjSpec,
+    linkage: crank_linkage_mod.CrankLinkage,
+    joints: dict[str, str],
+    outboardDirection_world: np.ndarray,
+    upDirection_world: np.ndarray,
+    drive_name: str,
+) -> list[str]:
+    """Checks a drive's CAD linkage against its CrankLinkage, and snaps differences
+    under the snap limit (the export's float precision) so every dimension is exactly
+    the CrankLinkage's.
+
+    It exists because the exact linkage needs the CAD's reference pose on the
+    CrankLinkage's kinematics to round off, and a CAD export's lengths carry float noise
+    (about 0.1 micrometer for the FAAV) that the parameter file can't remove.
+
+    :param spec: The MjSpec, changed in place.
+    :param linkage: The drive's CrankLinkage.
+    :param joints: The drive's CAD joint names.
+    :param outboardDirection_world: A (3,) ndarray of floats representing the
+        CrankLinkage's outboard direction (in world axes).
+    :param upDirection_world: A (3,) ndarray of floats representing the CrankLinkage's
+        up direction (in world axes).
+    :param drive_name: The drive's name, for messages.
+    :return: A list of strs describing what was snapped (empty if nothing was).
+    """
+    pose = _ReferencePose(spec)
+    hingeAxisDirection_world = np.asarray(
+        pose.data.xaxis[pose.model.joint(joints["gearbox_crank"]).id], dtype=float
+    ).copy()
+
+    def in_plane(vector: np.ndarray) -> np.ndarray:
+        # The vector's part in the flap plane (perpendicular to the hinges' axes).
+        return np.asarray(
+            vector - (vector @ hingeAxisDirection_world) * hingeAxisDirection_world,
+            dtype=float,
+        )
+
+    def signed_angle_rad(u: np.ndarray, v: np.ndarray) -> float:
+        # The angle from u to v in the flap plane, positive about the hinges' axis.
+        u, v = in_plane(u), in_plane(v)
+        return float(np.arctan2(np.cross(u, v) @ hingeAxisDirection_world, u @ v))
+
+    # The CAD's four linkage points at the reference pose.
+    gearboxAxis_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["gearbox_crank"]
+    )
+    shoulder_world_worldOrigin = pose.anchor_world_worldOrigin(joints["wing"])
+    wingCrankTip_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["link_on_wing_crank"]
+    )
+    gearboxCrankTip_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["link_on_gearbox_crank"]
+    )
+    # The CrankLinkage's gearbox to shoulder offset, in world axes.
+    shoulder_world_gearboxAxis = (
+        linkage.gearbox_to_shoulder_y * outboardDirection_world
+        + linkage.gearbox_to_shoulder_z * upDirection_world
+    )
+    # Every difference between the CAD and the CrankLinkage, in meters.
+    differences = {
+        "the gearbox to shoulder offset": float(
+            np.linalg.norm(
+                in_plane(shoulder_world_worldOrigin - gearboxAxis_world_worldOrigin)
+                - shoulder_world_gearboxAxis
+            )
+        ),
+        "the gearbox crank length": abs(
+            float(
+                np.linalg.norm(
+                    in_plane(
+                        gearboxCrankTip_world_worldOrigin
+                        - gearboxAxis_world_worldOrigin
+                    )
+                )
+            )
+            - linkage.gearbox_crank_length
+        ),
+        "the wing crank length": abs(
+            float(
+                np.linalg.norm(
+                    in_plane(
+                        wingCrankTip_world_worldOrigin - shoulder_world_worldOrigin
+                    )
+                )
+            )
+            - linkage.wing_crank_length
+        ),
+        "the link length": abs(
+            float(
+                np.linalg.norm(
+                    in_plane(
+                        gearboxCrankTip_world_worldOrigin
+                        - wingCrankTip_world_worldOrigin
+                    )
+                )
+            )
+            - linkage.linkage_length
+        ),
+    }
+    too_far = {key: value for key, value in differences.items() if value >= _SNAP_LIMIT}
+    if too_far:
+        listed = "; ".join(
+            f"{key} by {value * 1e3:.4f} mm" for key, value in too_far.items()
+        )
+        raise ValueError(
+            f'The drive "{drive_name}"\'s CAD linkage differs from its crank linkage file: '
+            f"{listed}. Correct the crank linkage file (or the CAD) so they agree."
+        )
+    if max(differences.values()) < _ROUND_OFF:
+        return []
+
+    report = []
+    link_body = pose.body_of(joints["link_on_wing_crank"])
+    link_end_body = pose.body_of(joints["link_on_gearbox_crank"])
+    gearbox_crank_body = pose.body_of(joints["gearbox_crank"])
+    identity = np.eye(3, dtype=float)
+
+    # Step 1, the wing crank's length: slide the link body along the wing crank, keeping
+    # the wing (and so the shoulder and the flap angle) where the CAD has it.
+    wingCrankTip_world_shoulder = in_plane(
+        wingCrankTip_world_worldOrigin - shoulder_world_worldOrigin
+    )
+    wing_crank_slide = linkage.wing_crank_length - float(
+        np.linalg.norm(wingCrankTip_world_shoulder)
+    )
+    pose = pose.moved(
+        link_body,
+        identity,
+        wingCrankTip_world_worldOrigin,
+        wing_crank_slide
+        * wingCrankTip_world_shoulder
+        / np.linalg.norm(wingCrankTip_world_shoulder),
+    )
+    report.append(
+        f"the link slid {wing_crank_slide * 1e6:+.3f} um along the wing crank"
+    )
+
+    # Step 2, the link's length: slide the link's end bearing body along the link.
+    wingCrankTip_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["link_on_wing_crank"]
+    )
+    gearboxCrankTip_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["link_on_gearbox_crank"]
+    )
+    gearboxCrankTip_world_wingCrankTip = in_plane(
+        gearboxCrankTip_world_worldOrigin - wingCrankTip_world_worldOrigin
+    )
+    link_slide = linkage.linkage_length - float(
+        np.linalg.norm(gearboxCrankTip_world_wingCrankTip)
+    )
+    pose = pose.moved(
+        link_end_body,
+        identity,
+        gearboxCrankTip_world_worldOrigin,
+        link_slide
+        * gearboxCrankTip_world_wingCrankTip
+        / np.linalg.norm(gearboxCrankTip_world_wingCrankTip),
+    )
+    report.append(
+        f"the link's end bearing slid {link_slide * 1e6:+.3f} um along the link"
+    )
+
+    # Step 3, the gearbox axis: at the CrankLinkage's offset from the shoulder, keeping
+    # its position along the hinges' axis.
+    gearboxAxis_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["gearbox_crank"]
+    )
+    newGearboxAxis_world_worldOrigin = (
+        shoulder_world_worldOrigin - shoulder_world_gearboxAxis
+    )
+    newGearboxAxis_world_worldOrigin = (
+        newGearboxAxis_world_worldOrigin
+        + (
+            (gearboxAxis_world_worldOrigin - newGearboxAxis_world_worldOrigin)
+            @ hingeAxisDirection_world
+        )
+        * hingeAxisDirection_world
+    )
+    gearbox_shift_world = (
+        newGearboxAxis_world_worldOrigin - gearboxAxis_world_worldOrigin
+    )
+    pose = pose.moved(
+        gearbox_crank_body, identity, gearboxAxis_world_worldOrigin, gearbox_shift_world
+    )
+    report.append(
+        f"the gearbox crank moved {np.linalg.norm(gearbox_shift_world) * 1e6:.3f} um"
+    )
+
+    # Step 4, the gearbox crank's tip: where the gearbox crank's circle about the
+    # gearbox axis meets the link's circle about the wing crank's tip, the intersection
+    # nearest the old tip. Then turn the link about its wing crank hinge, and the
+    # gearbox crank about its axis, so they meet there.
+    #
+    # The three points after steps 1 to 3.
+    gearboxAxis_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["gearbox_crank"]
+    )
+    wingCrankTip_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["link_on_wing_crank"]
+    )
+    gearboxCrankTip_world_worldOrigin = pose.anchor_world_worldOrigin(
+        joints["link_on_gearbox_crank"]
+    )
+    # The line between the two circles' centers (the gearbox axis and the wing crank's
+    # tip), in the flap plane, and its length.
+    between_world = in_plane(
+        wingCrankTip_world_worldOrigin - gearboxAxis_world_worldOrigin
+    )
+    distance = float(np.linalg.norm(between_world))
+    # The two circles' radii: the gearbox crank's length (about the gearbox axis) and
+    # the link's length (about the wing crank's tip), both from the CrankLinkage.
+    r_crank, r_link = linkage.gearbox_crank_length, linkage.linkage_length
+    # The standard two circle construction. An intersection point is a along the line
+    # between the centers (from the gearbox axis) and h across it. Since it is r_crank
+    # from the gearbox axis, a^2 + h^2 = r_crank^2, and since it is r_link from the wing
+    # crank's tip, (distance - a)^2 + h^2 = r_link^2. Subtracting the two gives a, and
+    # either then gives h.
+    a = (r_crank**2 - r_link**2 + distance**2) / (2.0 * distance)
+    # h is zero when the circles just touch (the linkage at a dead center), and the max
+    # guards against round off making r_crank^2 - a^2 slightly negative there.
+    h = float(np.sqrt(max(r_crank**2 - a**2, 0.0)))
+    # Unit vectors along the line between the centers, and across it in the flap plane
+    # (the hinges' axis crossed with the along direction).
+    along_world = between_world / distance
+    across_world = np.cross(hingeAxisDirection_world, along_world)
+    # Two circles generally cross at two points, mirror images across the line between
+    # their centers: the linkage's two assembly branches (the link above or below that
+    # line). Both are kept as candidates.
+    candidates = [
+        gearboxAxis_world_worldOrigin + a * along_world + h * across_world,
+        gearboxAxis_world_worldOrigin + a * along_world - h * across_world,
+    ]
+    # Keep the one nearest the CAD's own gearbox crank tip. A snap moves the tip by
+    # under a micrometer, so the CAD's branch is the candidate that close to it, and the
+    # other branch is millimeters away, so the mechanism never flips to its other
+    # assembly.
+    newGearboxCrankTip_world_worldOrigin = min(
+        candidates,
+        key=lambda candidate: float(
+            np.linalg.norm(in_plane(candidate - gearboxCrankTip_world_worldOrigin))
+        ),
+    )
+    # How far the link must turn about its wing crank hinge to carry its end from the
+    # old tip to the new one.
+    link_turn_rad = signed_angle_rad(
+        gearboxCrankTip_world_worldOrigin - wingCrankTip_world_worldOrigin,
+        newGearboxCrankTip_world_worldOrigin - wingCrankTip_world_worldOrigin,
+    )
+    # How far the gearbox crank must turn about the gearbox axis to point at the new
+    # tip, so the crank arm and the link's end bearing stay together.
+    crank_turn_rad = signed_angle_rad(
+        gearboxCrankTip_world_worldOrigin - gearboxAxis_world_worldOrigin,
+        newGearboxCrankTip_world_worldOrigin - gearboxAxis_world_worldOrigin,
+    )
+
+    def rotation(angle_rad: float) -> np.ndarray:
+        # The active rotation by an angle about the hinges' axis.
+        quat = np.zeros(4, dtype=float)
+        mujoco.mju_axisAngle2Quat(quat, hingeAxisDirection_world, angle_rad)
+        matrix = np.zeros(9, dtype=float)
+        mujoco.mju_quat2Mat(matrix, quat)
+        return matrix.reshape(3, 3)
+
+    pose = pose.moved(
+        link_body,
+        rotation(link_turn_rad),
+        wingCrankTip_world_worldOrigin,
+        np.zeros(3, dtype=float),
+    )
+    pose = pose.moved(
+        gearbox_crank_body,
+        rotation(crank_turn_rad),
+        gearboxAxis_world_worldOrigin,
+        np.zeros(3, dtype=float),
+    )
+    report.append(
+        f"the link turned {np.rad2deg(link_turn_rad) * 3600.0:+.3f} arcsec and the "
+        f"gearbox crank {np.rad2deg(crank_turn_rad) * 3600.0:+.3f} arcsec to meet"
+    )
+    return report
+
+
+class RobotDrive:
+    """A class used to hold one of a robot's drives: a motor and its crank linkage.
+
+    It holds the drive's name and side, its parameter files, its CrankLinkage, and its
+    MuJoCoCrankLinkageJoints.
+    """
+
+    __slots__ = (
+        "_name",
+        "_side",
+        "_crank_linkage_path",
+        "_powertrain_path",
+        "_linkage",
+        "_joints",
+    )
+
+    def __init__(
+        self,
+        name: str,
+        side: str,
+        crank_linkage_path: Path,
+        powertrain_path: Path,
+        linkage: crank_linkage_mod.CrankLinkage,
+        joints: _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints,
+    ) -> None:
+        """The initialization method.
+
+        :param name: The drive's name.
+        :param side: "left" or "right", the side of the wing its linkage drives.
+        :param crank_linkage_path: The drive's crank linkage file.
+        :param powertrain_path: The drive's powertrain file.
+        :param linkage: The drive's CrankLinkage.
+        :param joints: The drive's MuJoCoCrankLinkageJoints.
+        :return: None
+        """
+        self._name = name
+        self._side = side
+        self._crank_linkage_path = crank_linkage_path
+        self._powertrain_path = powertrain_path
+        self._linkage = linkage
+        self._joints = joints
+
+    # --- Immutable: read only properties ---
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def side(self) -> str:
+        return self._side
+
+    @property
+    def crank_linkage_path(self) -> Path:
+        return self._crank_linkage_path
+
+    @property
+    def powertrain_path(self) -> Path:
+        return self._powertrain_path
+
+    @property
+    def linkage(self) -> crank_linkage_mod.CrankLinkage:
+        return self._linkage
+
+    @property
+    def joints(self) -> _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints:
+        return self._joints
+
+
+class RobotDescription:
+    """A class used to load a robot's MuJoCo model from its CAD export and Ptera
+    Software's overlay.
+
+    See this module's docstring for what it does and the overlay's format.
+    """
+
+    __slots__ = (
+        "_overlay_path",
+        "_mjcf_path",
+        "_base_body",
+        "_model",
+        "_drives",
+        "_snaps",
+    )
+
+    def __init__(self, overlay_path: str | Path) -> None:
+        """The initialization method.
+
+        :param overlay_path: The overlay file's path (a str or a Path).
+        :return: None
+        """
+        overlay_path = Path(overlay_path)
+        overlay = _read_json(overlay_path, "overlay")
+        where = f"The overlay {overlay_path}"
+        folder = overlay_path.parent
+
+        # The overlay's format and the CAD's axes.
+        format_version = _require(overlay, "format_version", int, where)
+        if format_version != _FORMAT_VERSION:
+            raise ValueError(
+                f"{where} has format_version {format_version}, but this version of "
+                f"Ptera Software reads {_FORMAT_VERSION}."
+            )
+        cad_axes = _require(overlay, "cad_axes", str, where)
+        if cad_axes != "FRD":
+            raise ValueError(f'{where}\'s "cad_axes" must be "FRD", got "{cad_axes}".')
+
+        # The CAD export.
+        mjcf_path = folder / str(_require(overlay, "mjcf_path", str, where))
+        if not mjcf_path.is_file():
+            raise ValueError(
+                f"The CAD export {mjcf_path} doesn't exist. Put the robot's CAD export "
+                f"there (it isn't in version control)."
+            )
+        spec = mujoco.MjSpec.from_file(str(mjcf_path))
+
+        # The base body, which gets the free joint.
+        base_body = str(_require(overlay, "base_body", str, where))
+        if spec.body(base_body) is None:
+            raise ValueError(f'The CAD export has no body named "{base_body}".')
+
+        # Remove the listed soft equality constraints.
+        equalities = {equality.name: equality for equality in spec.equalities}
+        for name in _require(overlay, "removed_equalities", list, where):
+            if name not in equalities:
+                raise ValueError(f'The CAD export has no equality named "{name}".')
+            spec.delete(equalities[name])
+
+        # Weld the listed joints at their CAD pose by removing them.
+        for name in _require(overlay, "welded_joints", list, where):
+            joint = spec.joint(name)
+            if joint is None:
+                raise ValueError(f'The CAD export has no joint named "{name}".')
+            spec.delete(joint)
+
+        # Free the base body.
+        spec.body(base_body).add_freejoint()
+
+        # Each drive: its CrankLinkage, its CAD linkage checked (and snapped) against
+        # it.
+        drive_entries = _require(overlay, "drives", list, where)
+        if not drive_entries:
+            raise ValueError(f"{where} lists no drives.")
+        drive_inputs = []
+        snaps: list[str] = []
+        for index, entry in enumerate(drive_entries):
+            entry_where = f"{where}'s drive {index}"
+            if not isinstance(entry, dict):
+                raise ValueError(f"{entry_where} must be a JSON object.")
+            name = _require(entry, "name", str, entry_where)
+            side = _require(entry, "side", str, entry_where)
+            if side not in _OUTBOARD_DIRECTIONS:
+                raise ValueError(
+                    f'{entry_where}\'s "side" must be "left" or "right", got "{side}".'
+                )
+            crank_linkage_path = folder / _require(
+                entry, "crank_linkage_path", str, entry_where
+            )
+            powertrain_path = folder / _require(
+                entry, "powertrain_path", str, entry_where
+            )
+            joints = _require(entry, "joints", dict, entry_where)
+            for key in _REQUIRED_DRIVE_JOINTS:
+                _require(joints, key, str, f"{entry_where}'s joints")
+            for key in joints:
+                if key not in _REQUIRED_DRIVE_JOINTS + _OPTIONAL_DRIVE_JOINTS:
+                    raise ValueError(
+                        f'{entry_where}\'s joints has an unknown key "{key}".'
+                    )
+            for joint_name in joints.values():
+                if spec.joint(joint_name) is None:
+                    raise ValueError(
+                        f'The CAD export has no joint named "{joint_name}".'
+                    )
+            linkage = _crank_linkage_from_files(crank_linkage_path, powertrain_path)
+            outboardDirection_world = _OUTBOARD_DIRECTIONS[side]
+            drive_snaps = _snap_linkage(
+                spec, linkage, joints, outboardDirection_world, _UP_DIRECTION, name
+            )
+            if drive_snaps:
+                message = (
+                    f'Snapped the drive "{name}"\'s CAD linkage to its crank linkage file '
+                    f"(the export's float precision): " + "; ".join(drive_snaps) + "."
+                )
+                # A warning, not a log message, so it shows on every load without the
+                # package's logging set up (the package logger has a NullHandler).
+                warnings.warn(message, stacklevel=2)
+                snaps.append(message)
+            drive_inputs.append(
+                (name, side, crank_linkage_path, powertrain_path, linkage, joints)
+            )
+
+        # Compile the model, and build each drive's MuJoCoCrankLinkageJoints on it.
+        model = spec.compile()
+        drives = []
+        for (
+            name,
+            side,
+            crank_linkage_path,
+            powertrain_path,
+            linkage,
+            joints,
+        ) in drive_inputs:
+            drive_joints = _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints(
+                model,
+                linkage,
+                gearbox_crank_joint=joints["gearbox_crank"],
+                link_on_wing_crank_joint=joints["link_on_wing_crank"],
+                link_on_gearbox_crank_joint=joints["link_on_gearbox_crank"],
+                wing_joint=joints["wing"],
+                outboard_direction=_OUTBOARD_DIRECTIONS[side],
+                up_direction=_UP_DIRECTION,
+                mirrored_wing_joint=joints.get("mirrored_wing"),
+            )
+            drives.append(
+                RobotDrive(
+                    name,
+                    side,
+                    crank_linkage_path,
+                    powertrain_path,
+                    linkage,
+                    drive_joints,
+                )
+            )
+
+        self._overlay_path = overlay_path
+        self._mjcf_path = mjcf_path
+        self._base_body = base_body
+        self._model = model
+        self._drives = tuple(drives)
+        self._snaps = tuple(snaps)
+
+    # --- Immutable: read only properties ---
+    @property
+    def overlay_path(self) -> Path:
+        return self._overlay_path
+
+    @property
+    def mjcf_path(self) -> Path:
+        return self._mjcf_path
+
+    @property
+    def base_body(self) -> str:
+        return self._base_body
+
+    @property
+    def model(self) -> mujoco.MjModel:
+        return self._model
+
+    @property
+    def drives(self) -> tuple[RobotDrive, ...]:
+        return self._drives
+
+    @property
+    def snaps(self) -> tuple[str, ...]:
+        return self._snaps
