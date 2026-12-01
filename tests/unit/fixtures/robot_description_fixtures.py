@@ -36,6 +36,35 @@ FILE_LEADING_EDGE_MASS = 0.0048
 FILE_MEMBRANE_MASS = 0.014
 FILE_LEADING_EDGE_FLAP_INERTIA = 3e-4
 FILE_MEMBRANE_FLAP_INERTIA = 7e-4
+# The test sensors: an IMU on the wing with an offset and all three angles (so its
+# readings pass through the wing's hinge), an IMU on the airframe at the part's own
+# placement, and a GPS on the airframe with an offset.
+SENSORS: list[dict[str, Any]] = [
+    {
+        "name": "wing_imu",
+        "type": "imu",
+        "body": "wing",
+        "offset_m": [0.01, -0.05, 0.002],
+        "angles_izyx_deg": [30.0, -20.0, 45.0],
+        "sample_rate_hz": 1000,
+    },
+    {
+        "name": "imu",
+        "type": "imu",
+        "body": "airframe",
+        "offset_m": [0.0, 0.0, 0.0],
+        "angles_izyx_deg": [0.0, 0.0, 0.0],
+        "sample_rate_hz": 500.0,
+    },
+    {
+        "name": "gps",
+        "type": "gps",
+        "body": "airframe",
+        "offset_m": [-0.02, 0.01, -0.015],
+        "angles_izyx_deg": [0.0, 0.0, 90.0],
+        "sample_rate_hz": 10,
+    },
+]
 OUTBOARD = np.array([0.0, -1.0, 0.0], dtype=float)
 UP = np.array([0.0, 0.0, -1.0], dtype=float)
 
@@ -67,6 +96,7 @@ def write_robot_folder_fixture(
     leading_edge_source: str = "cad_shape",
     membrane_source: str = "cad_shape",
     wing_file_changes: dict[str, dict[str, Any]] | None = None,
+    sensors: list[dict[str, Any]] | None = None,
 ) -> Path:
     """This method writes a small robot folder and returns its overlay's path.
 
@@ -90,6 +120,8 @@ def write_robot_folder_fixture(
     :param membrane_source: The membrane's mass source. The default is "cad_shape".
     :param wing_file_changes: Entries of the wing parameter file's parts to replace, by
         part ("leading_edge" or "membrane"). The default is None.
+    :param sensors: The sensors file's "sensors" list, or None for no sensors file. The
+        default is None.
     :return robot_overlay_fixture: The overlay file's path.
     """
     linkage = ps.crank_linkage.CrankLinkage(
@@ -267,6 +299,11 @@ def write_robot_folder_fixture(
         "welded_joints": ["tail_hinge"],
         "drives": [drive],
     }
+    if sensors is not None:
+        (folder / "sensors.json").write_text(
+            json.dumps({"sensors": sensors}), encoding="utf-8"
+        )
+        overlay["sensors_path"] = "sensors.json"
     for key, value in (overlay_changes or {}).items():
         if value is None:
             overlay.pop(key, None)

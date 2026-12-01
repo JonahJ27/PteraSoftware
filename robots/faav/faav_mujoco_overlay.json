@@ -13,6 +13,7 @@
     "Inverted-V-Tail-Assembly-30_1__Revolute-20",
     "Inverted-V-Tail-Assembly-30_1__Revolute-21"
   ],
+  "sensors_path": "faav_sensors.json",
   "drives": [
     {
       "name": "flap",

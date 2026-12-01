@@ -617,5 +617,277 @@ class TestRobotDescriptionMarkers(_TemporaryFolderTestCase):
         )
 
 
+def _active_izyx(angles_deg: list[float]) -> np.ndarray:
+    """Returns the sensor's axes in its part's axes (as columns) for angles describing
+    the orientation of the sensor's axes relative to the part's axes using an intrinsic
+    zy'x" sequence: the part's axes turned about z, then the new y, then the newest x.
+
+    Built from elemental rotations, independently of _transformations.
+    """
+    angleX, angleY, angleZ = np.deg2rad(angles_deg)
+    cx, sx, cy, sy, cz, sz = (
+        np.cos(angleX),
+        np.sin(angleX),
+        np.cos(angleY),
+        np.sin(angleY),
+        np.cos(angleZ),
+        np.sin(angleZ),
+    )
+    turn_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]], dtype=float)
+    turn_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], dtype=float)
+    turn_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], dtype=float)
+    return np.asarray(turn_z @ turn_y @ turn_x, dtype=float)
+
+
+class TestRobotDescriptionSensors(_TemporaryFolderTestCase):
+    """This class contains methods for testing the sensors' placements and readings."""
+
+    robot: robot_description.RobotDescription
+    report: list[str]
+
+    def setUp(self) -> None:
+        """Make the temporary folder and load the fixture robot with its sensors."""
+        super().setUp()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.robot = self.load(
+                with_rotor=True, with_wings=True, sensors=fixtures.SENSORS
+            )
+        self.report = [str(warning.message) for warning in caught]
+
+    def _held_data(
+        self,
+        gravity_world: list[float],
+        velocity_world: list[float],
+        omegaRad_base: list[float],
+    ) -> mujoco.MjData:
+        """Returns a MjData whose sensors are computed with the robot in a tilted pose,
+        moving rigidly (the base's linear velocity of its origin in world axes and
+        angular velocity in its own axes, the mechanism still) with zero acceleration,
+        as if held.
+
+        mj_inverse computes the sensors from the given accelerations.
+        """
+        model = self.robot.model
+        model.opt.gravity[:] = gravity_world
+        data = mujoco.MjData(model)
+        drive = self.robot.drives[0]
+        data.qpos[drive.joints.qpos_indices] = drive.joints.joint_angles(0.7)
+        quat_wxyz = np.array([0.9, 0.1, 0.3, -0.2])
+        data.qpos[3:7] = quat_wxyz / np.linalg.norm(quat_wxyz)
+        data.qvel[0:3] = velocity_world
+        data.qvel[3:6] = omegaRad_base
+        data.qacc[:] = 0.0
+        mujoco.mj_inverse(model, data)
+        return data
+
+    def _sensor(self, name: str) -> robot_description.RobotSensor:
+        """Returns the robot's sensor with this name."""
+        return next(sensor for sensor in self.robot.sensors if sensor.name == name)
+
+    def test_sites_are_at_the_placements(self) -> None:
+        """Test that each sensor's site is at its offset from its part's origin (in the
+        part's axes) and turned by its angles (intrinsic zy'x") from its part's axes, in
+        a pose with the wing turned."""
+        model = self.robot.model
+        data = self._held_data([0.0, 0.0, 0.0], [0.0] * 3, [0.0] * 3)
+        for entry in fixtures.SENSORS:
+            body = model.body(entry["body"]).id
+            site = model.site(entry["name"]).id
+            body_xmat = data.xmat[body].reshape(3, 3)
+            np.testing.assert_allclose(
+                data.site_xpos[site],
+                data.xpos[body] + body_xmat @ np.array(entry["offset_m"]),
+                atol=1e-15,
+            )
+            np.testing.assert_allclose(
+                data.site_xmat[site].reshape(3, 3),
+                body_xmat @ _active_izyx(entry["angles_izyx_deg"]),
+                atol=1e-14,
+            )
+
+    def test_zero_placement_is_the_parts_frame(self) -> None:
+        """Test that a sensor with zero offset and angles has its part's origin and
+        axes."""
+        model = self.robot.model
+        data = self._held_data([0.0, 0.0, 0.0], [0.0] * 3, [0.0] * 3)
+        body = model.body("airframe").id
+        site = model.site("imu").id
+        np.testing.assert_allclose(data.site_xpos[site], data.xpos[body], atol=1e-15)
+        np.testing.assert_allclose(data.site_xmat[site], data.xmat[body], atol=1e-15)
+
+    def test_each_type_gets_its_readings(self) -> None:
+        """Test that an IMU reads a gyro, an accelerometer, and a framequat, and a GPS a
+        framepos and a framelinvel, with the sizes MuJoCo gives them, under the sensors'
+        names."""
+        data = self._held_data([0.0, 0.0, 0.0], [0.0] * 3, [0.0] * 3)
+        sizes = {
+            "gyro": 3,
+            "accelerometer": 3,
+            "framequat": 4,
+            "framepos": 3,
+            "framelinvel": 3,
+        }
+        for sensor in self.robot.sensors:
+            readings = sensor.readings(data)
+            expected = (
+                ["gyro", "accelerometer", "framequat"]
+                if sensor.type == "imu"
+                else ["framepos", "framelinvel"]
+            )
+            self.assertEqual(list(readings), expected)
+            for reading, value in readings.items():
+                self.assertEqual(value.shape, (sizes[reading],))
+                self.assertEqual(
+                    sensor.sensor_names[reading], f"{sensor.name}_{reading}"
+                )
+
+    def test_imu_at_rest_reads_gravity_up(self) -> None:
+        """Test that a held IMU's accelerometer reads the gravity's opposite (the
+        support's push) in its own axes, its gyro reads zero, and its framequat is its
+        site's orientation."""
+        gravity_world = np.array([0.0, 0.0, 9.80665])
+        data = self._held_data(list(gravity_world), [0.0] * 3, [0.0] * 3)
+        for name in ("wing_imu", "imu"):
+            site_xmat = data.site_xmat[self.robot.model.site(name).id].reshape(3, 3)
+            readings = self._sensor(name).readings(data)
+            np.testing.assert_allclose(
+                readings["accelerometer"], site_xmat.T @ -gravity_world, atol=1e-12
+            )
+            np.testing.assert_allclose(readings["gyro"], np.zeros(3), atol=1e-15)
+            quat_wxyz = np.zeros(4)
+            mujoco.mju_mat2Quat(quat_wxyz, site_xmat.ravel())
+            np.testing.assert_allclose(
+                np.abs(readings["framequat"] @ quat_wxyz), 1.0, atol=1e-12
+            )
+
+    def test_imu_spinning_reads_rate_and_centripetal_acceleration(self) -> None:
+        """Test that an IMU on a robot spinning steadily (no gravity) reads the angular
+        velocity in its own axes and the centripetal acceleration omega x (omega x r) at
+        its lever arm r from the base's origin, in its own axes."""
+        model = self.robot.model
+        omegaRad_base = np.array([0.4, -0.7, 1.1])
+        data = self._held_data([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], list(omegaRad_base))
+        base = model.body("airframe").id
+        omegaRad_world = data.xmat[base].reshape(3, 3) @ omegaRad_base
+        for name in ("wing_imu", "imu"):
+            site = model.site(name).id
+            site_xmat = data.site_xmat[site].reshape(3, 3)
+            lever_world = data.site_xpos[site] - data.xpos[base]
+            readings = self._sensor(name).readings(data)
+            np.testing.assert_allclose(
+                readings["gyro"], site_xmat.T @ omegaRad_world, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                readings["accelerometer"],
+                site_xmat.T
+                @ np.cross(omegaRad_world, np.cross(omegaRad_world, lever_world)),
+                atol=1e-14,
+            )
+        # The wing IMU is off the base's origin, so the check isn't vacuous there.
+        self.assertGreater(
+            np.linalg.norm(self._sensor("wing_imu").readings(data)["accelerometer"]),
+            0.05,
+        )
+
+    def test_gps_reads_position_and_velocity_in_world_axes(self) -> None:
+        """Test that a GPS reads its site's position and its velocity v + omega x r in
+        world axes."""
+        model = self.robot.model
+        velocity_world = np.array([1.0, 2.0, 3.0])
+        omegaRad_base = np.array([0.4, -0.7, 1.1])
+        data = self._held_data(
+            [0.0, 0.0, 9.80665], list(velocity_world), list(omegaRad_base)
+        )
+        base = model.body("airframe").id
+        site = model.site("gps").id
+        omegaRad_world = data.xmat[base].reshape(3, 3) @ omegaRad_base
+        readings = self._sensor("gps").readings(data)
+        np.testing.assert_allclose(
+            readings["framepos"], data.site_xpos[site], atol=1e-15
+        )
+        np.testing.assert_allclose(
+            readings["framelinvel"],
+            velocity_world
+            + np.cross(omegaRad_world, data.site_xpos[site] - data.xpos[base]),
+            atol=1e-14,
+        )
+
+    def test_places_from_cgP1_and_the_report(self) -> None:
+        """Test that each sensor's place from CgP1 is its site's position with the wings
+        level minus CgP1, and that the load warns with one line per sensor."""
+        model = self.robot.model
+        drive = self.robot.drives[0]
+        data = mujoco.MjData(model)
+        data.qpos[drive.joints.qpos_indices] = drive.joints.joint_angles(
+            drive.level_gearbox_crank_joint_angle_rad
+        )
+        mujoco.mj_kinematics(model, data)
+        for sensor in self.robot.sensors:
+            np.testing.assert_allclose(
+                sensor.sensorOrigin_world_cgP1,
+                data.site_xpos[model.site(sensor.name).id]
+                - self.robot.cgP1_world_worldOrigin,
+                atol=1e-15,
+            )
+        self.assertEqual(len(self.robot.sensor_report), 3)
+        self.assertIn('imu "wing_imu" (1000 Hz) on wing', self.robot.sensor_report[0])
+        self.assertTrue(
+            any(
+                message.startswith("The robot model's sensors")
+                for message in self.report
+            )
+        )
+
+    def test_properties(self) -> None:
+        """Test the sensors' properties, and the model's zeroed gravity."""
+        self.assertEqual(self.robot.sensors_path, self.folder / "sensors.json")
+        wing_imu = self._sensor("wing_imu")
+        self.assertEqual(wing_imu.body, "wing")
+        self.assertEqual(wing_imu.sample_rate_hz, 1000.0)
+        np.testing.assert_array_equal(
+            wing_imu.sensorOrigin_part_partOrigin, [0.01, -0.05, 0.002]
+        )
+        np.testing.assert_array_equal(
+            wing_imu.angles_part_to_sensor_izyx, [30.0, -20.0, 45.0]
+        )
+        np.testing.assert_array_equal(self.load().model.opt.gravity, np.zeros(3))
+
+    def test_no_sensors_file(self) -> None:
+        """Test that a robot without a sensors file has no sensors."""
+        robot = self.load()
+        self.assertIsNone(robot.sensors_path)
+        self.assertEqual(robot.sensors, ())
+        self.assertEqual(robot.model.nsensor, 0)
+
+    def test_bad_sensors_raise(self) -> None:
+        """Test that each kind of bad sensor entry raises a ValueError naming it."""
+        good = fixtures.SENSORS[0]
+        cases = [
+            ({**good, "body": "no_such_body"}, "no body named"),
+            ({**good, "type": "lidar"}, '"type" must be one of'),
+            ({**good, "offset_m": [0.0, 0.0]}, '"offset_m" must be a list'),
+            ({**good, "angles_izyx_deg": [0.0, "1", 0.0]}, '"angles_izyx_deg"'),
+            ({**good, "sample_rate_hz": 0}, '"sample_rate_hz" must be a positive'),
+            ({**good, "sample_rate_hz": True}, '"sample_rate_hz" must be a positive'),
+            ({**good, "name": ""}, '"name" is empty'),
+            (
+                {key: value for key, value in good.items() if key != "offset_m"},
+                "offset_m",
+            ),
+        ]
+        for entry, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.load(sensors=[entry])
+        with self.assertRaisesRegex(ValueError, "two sensors named"):
+            self.load(sensors=[good, good])
+
+    def test_missing_sensors_file_raises(self) -> None:
+        """Test that an overlay pointing to a missing sensors file raises."""
+        with self.assertRaisesRegex(ValueError, "sensors file .* doesn't exist"):
+            self.load(overlay_changes={"sensors_path": "missing.json"})
+
+
 if __name__ == "__main__":
     unittest.main()

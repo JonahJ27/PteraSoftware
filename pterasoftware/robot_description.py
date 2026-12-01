@@ -1,18 +1,20 @@
-"""Contains the RobotDescription and RobotDrive classes, which load a robot's MuJoCo
-model from its CAD export and Ptera Software's overlay.
+"""Contains the RobotDescription, RobotDrive, and RobotSensor classes, which load a
+robot's MuJoCo model from its CAD export and Ptera Software's overlay.
 
 A robot's folder (for example, robots/faav/) holds its CAD export (an MJCF file, with
-its meshes) and Ptera Software's overlay, a JSON file that names the parts of the export
-the model uses and says what Ptera Software adds to it. The export stays exactly as the
-CAD tool writes it, so a re-export changes nothing else. RobotDescription reads both and
-builds the model:
-
-- It removes the soft equality constraints the overlay lists, since each drive's linkage
-is made exact instead (see MuJoCoCrankLinkageJoints). - It welds the joints the overlay
-lists, at their CAD pose, by removing them. - It frees the base body, with a free joint.
-- For each drive (a motor and crank linkage): it builds the drive's CrankLinkage from
-its   crank linkage file and powertrain file, checks the CAD's linkage against it, and
-builds   the drive's MuJoCoCrankLinkageJoints.
+its meshes), Ptera Software's overlay (a JSON file that names the parts of the export
+the model uses and says what Ptera Software adds to it), and the files the overlay
+points to. The export stays exactly as the CAD tool writes it, so a re-export changes
+nothing else. RobotDescription reads them and builds the model. It removes the soft
+equality constraints the overlay lists, since each drive's linkage is made exact instead
+(see MuJoCoCrankLinkageJoints). It welds the joints the overlay lists, at their CAD
+pose, by removing them. It frees the base body, with a free joint. For each drive (a
+motor and crank linkage), it builds the drive's CrankLinkage from its crank linkage file
+and powertrain file, checks the CAD's linkage against it, and builds the drive's
+MuJoCoCrankLinkageJoints. It adds the sensors file's sensors. It sets the model's
+gravity to zero, since gravity is a property of each run (an OperatingPoint's g_E), not
+of the robot: whoever runs the model sets model.opt.gravity, which the IMUs'
+accelerometers read against.
 
 The CAD's linkage must match its crank linkage file. A dimension that differs by 1
 micrometer or more raises a ValueError naming it, since the file is the source of the
@@ -59,6 +61,27 @@ is reported as not given, but a NaN "mass_kg" with "cad_shape" raises a ValueErr
 since there is no mass to scale to. Every load warns with a report of each part's CAD
 and parameter file masses and inertias about the hinge, and the motor's split.
 
+The overlay's optional "sensors_path" entry is the robot's sensors file (for example
+faav_sensors.json), which places its sensors. Its "sensors" list has one entry per
+sensor. "name" is the sensor's name (the hardware's, so a controller reads the same
+names in simulation and on the robot), which names its MuJoCo site and, with a suffix,
+its MuJoCo sensors. "type" is "imu" or "gps". "body" is the CAD body (the part) it is
+mounted on. "offset_m" is the position of the sensor's origin relative to the part's
+origin, in the part's axes, in meters. "angles_izyx_deg" are the angles describing the
+orientation of the sensor's axes relative to the part's axes using an intrinsic zy'x"
+sequence, in degrees. With both zero, the sensor is at the part's origin with the part's
+axes, so moving the part in the CAD moves the sensor; the offsets move it without
+touching the CAD (for example, to the chip's real place on its board). "sample_rate_hz"
+is its sample rate. Moving a sensor moves only where it measures, not the part's mass.
+Every load warns with each sensor's place, from the world origin and from CgP1. An IMU
+reads its gyro (its angular velocity, in radians per second), its accelerometer (its
+acceleration minus the model's gravity, in meters per second squared), both in the
+sensor's axes, and its framequat (its axes' orientation relative to MuJoCo's world axes,
+a scalar first quaternion). A GPS reads its framepos (its position relative to the world
+origin, in meters) and its framelinvel (its velocity observed from the world frame, in
+meters per second), both in MuJoCo's world axes (docs/MUJOCO_CONVENTIONS.md gives their
+map to the Earth axes).
+
 The model's CgP1 marker is computed: the robot's center of mass with every drive's wings
 level (flap angle zero) on the upstroke.
 
@@ -78,7 +101,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from . import _mujoco_crank_linkage_joints
+from . import _mujoco_crank_linkage_joints, _transformations
 from . import crank_linkage as crank_linkage_mod
 
 # The overlay format this module reads.
@@ -109,6 +132,21 @@ _REQUIRED_DRIVE_JOINTS = (
     "wing",
 )
 _OPTIONAL_DRIVE_JOINTS = ("mirrored_wing",)
+
+# The MuJoCo sensors each sensor type gets, as (reading, MuJoCo sensor type) pairs, all
+# on the sensor's site. Each MuJoCo sensor is named "<sensor name>_<reading>". See this
+# module's docstring for each reading's axes and units.
+_SENSOR_READINGS = {
+    "imu": (
+        ("gyro", mujoco.mjtSensor.mjSENS_GYRO),
+        ("accelerometer", mujoco.mjtSensor.mjSENS_ACCELEROMETER),
+        ("framequat", mujoco.mjtSensor.mjSENS_FRAMEQUAT),
+    ),
+    "gps": (
+        ("framepos", mujoco.mjtSensor.mjSENS_FRAMEPOS),
+        ("framelinvel", mujoco.mjtSensor.mjSENS_FRAMELINVEL),
+    ),
+}
 
 
 def _read_json(path: Path, what: str) -> dict[str, Any]:
@@ -587,6 +625,15 @@ def _numbers(values: Any) -> str:
     :return: The space separated string.
     """
     return " ".join(f"{float(value):.17g}" for value in values)
+
+
+def _millimeters(vector_m: np.ndarray) -> str:
+    """Returns a vector in meters as a parenthesized list in millimeters.
+
+    :param vector_m: A (3,) ndarray of floats, in meters.
+    :return: The text, for example "(-48.55, -10.50, -31.50)".
+    """
+    return "(" + ", ".join(f"{1000.0 * value:.2f}" for value in vector_m) + ")"
 
 
 def _world_tensor(
@@ -1156,6 +1203,137 @@ def _level_joint_angle_rad(
     return upstroke_roots[0]
 
 
+def _three_numbers(mapping: dict[str, Any], key: str, where: str) -> np.ndarray:
+    """Returns a required entry of a parsed JSON object that must be a list of three
+    finite numbers.
+
+    :param mapping: The parsed JSON object.
+    :param key: The entry's key.
+    :param where: Where the object came from, for error messages.
+    :return: A (3,) ndarray of floats.
+    """
+    value = _require(mapping, key, list, where)
+    if len(value) != 3 or not all(
+        isinstance(number, (int, float))
+        and not isinstance(number, bool)
+        and np.isfinite(number)
+        for number in value
+    ):
+        raise ValueError(f'{where}\'s "{key}" must be a list of 3 finite numbers.')
+    return np.array(value, dtype=float)
+
+
+def _add_sensors(
+    spec: mujoco.MjSpec, sensors_path: Path
+) -> list[tuple[str, str, str, np.ndarray, np.ndarray, float, dict[str, str]]]:
+    """Adds a sensors file's sensors to a model specification: a site for each at its
+    placement, and its type's MuJoCo sensors on that site.
+
+    It exists because the CAD export has no sensors, and where a sensor sits changes
+    what it reads (an IMU away from the center of mass reads the robot's rotation as
+    acceleration), so each sensor's placement is set in the sensors file, not in code.
+
+    :param spec: The model specification, changed in place.
+    :param sensors_path: The sensors file's path.
+    :return: For each sensor, its name, its type, its body, the position of its origin
+        relative to its part's origin (in the part's axes, in meters), the angles
+        describing the orientation of its axes relative to the part's axes (intrinsic
+        zy'x", in degrees), its sample rate (in hertz), and its MuJoCo sensors' names by
+        reading.
+    """
+    sensors_file = _read_json(sensors_path, "sensors file")
+    where = f"The sensors file {sensors_path}"
+    entries = _require(sensors_file, "sensors", list, where)
+    sensors = []
+    names: set[str] = set()
+    for index, entry in enumerate(entries):
+        entry_where = f"{where}'s sensor {index}"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{entry_where} must be a JSON object.")
+
+        # The name, which names the site, so it must be new to the model.
+        name = str(_require(entry, "name", str, entry_where))
+        if not name:
+            raise ValueError(f'{entry_where}\'s "name" is empty.')
+        if name in names:
+            raise ValueError(f'{where} has two sensors named "{name}".')
+        if spec.site(name) is not None:
+            raise ValueError(
+                f'The CAD export already has a site named "{name}", so the sensor '
+                f"can't use that name."
+            )
+        names.add(name)
+
+        # The type, the part, and the sample rate.
+        sensor_type = str(_require(entry, "type", str, entry_where))
+        if sensor_type not in _SENSOR_READINGS:
+            raise ValueError(
+                f'{entry_where}\'s "type" must be one of '
+                f'{", ".join(_SENSOR_READINGS)}, got "{sensor_type}".'
+            )
+        body_name = str(_require(entry, "body", str, entry_where))
+        body = spec.body(body_name)
+        if body is None:
+            raise ValueError(f'The CAD export has no body named "{body_name}".')
+        sample_rate_hz = _require(entry, "sample_rate_hz", (int, float), entry_where)
+        if isinstance(sample_rate_hz, bool) or not (
+            np.isfinite(sample_rate_hz) and sample_rate_hz > 0.0
+        ):
+            raise ValueError(
+                f'{entry_where}\'s "sample_rate_hz" must be a positive number.'
+            )
+
+        # The placement: the position of the sensor's origin relative to the part's
+        # origin (in the part's axes), and the angles describing the orientation of the
+        # sensor's axes relative to the part's axes.
+        sensorOrigin_part_partOrigin = _three_numbers(entry, "offset_m", entry_where)
+        angles_part_to_sensor_izyx = _three_numbers(
+            entry, "angles_izyx_deg", entry_where
+        )
+        # The passive rotation from the part's axes to the sensor's axes.
+        R_pas_part_to_sensor = _transformations.generate_rot_T(
+            angles_part_to_sensor_izyx, passive=True, intrinsic=True, order="zyx"
+        )[:3, :3]
+        # A site's orientation is the rotation whose columns are the site's axes in its
+        # body's axes, which is the passive rotation from the sensor's axes to the
+        # part's axes (the transpose).
+        R_pas_sensor_to_part = R_pas_part_to_sensor.T
+        quat_wxyz = np.zeros(4)
+        mujoco.mju_mat2Quat(
+            quat_wxyz, np.ascontiguousarray(R_pas_sensor_to_part).ravel()
+        )
+        body.add_site(name=name, pos=sensorOrigin_part_partOrigin, quat=quat_wxyz)
+
+        # The type's MuJoCo sensors, all on the site.
+        sensor_names = {}
+        for reading, mujoco_type in _SENSOR_READINGS[sensor_type]:
+            sensor_name = f"{name}_{reading}"
+            if spec.sensor(sensor_name) is not None:
+                raise ValueError(
+                    f'The CAD export already has a sensor named "{sensor_name}".'
+                )
+            spec.add_sensor(
+                name=sensor_name,
+                type=mujoco_type,
+                objtype=mujoco.mjtObj.mjOBJ_SITE,
+                objname=name,
+            )
+            sensor_names[reading] = sensor_name
+
+        sensors.append(
+            (
+                name,
+                sensor_type,
+                body_name,
+                sensorOrigin_part_partOrigin,
+                angles_part_to_sensor_izyx,
+                float(sample_rate_hz),
+                sensor_names,
+            )
+        )
+    return sensors
+
+
 class RobotDrive:
     """A class used to hold one of a robot's drives: a motor and its crank linkage.
 
@@ -1246,6 +1424,130 @@ class RobotDrive:
         return self._level_gearbox_crank_joint_angle_rad
 
 
+class RobotSensor:
+    """A class used to hold one of a robot's sensors: its placement and its MuJoCo
+    sensors.
+
+    See robot_description's module docstring for each type's readings, their axes, and
+    their units.
+    """
+
+    __slots__ = (
+        "_name",
+        "_type",
+        "_body",
+        "_sensorOrigin_part_partOrigin",
+        "_angles_part_to_sensor_izyx",
+        "_sample_rate_hz",
+        "_sensor_names",
+        "_slices",
+        "_sensorOrigin_world_cgP1",
+    )
+
+    def __init__(
+        self,
+        name: str,
+        sensor_type: str,
+        body: str,
+        sensorOrigin_part_partOrigin: np.ndarray,
+        angles_part_to_sensor_izyx: np.ndarray,
+        sample_rate_hz: float,
+        sensor_names: dict[str, str],
+        model: mujoco.MjModel,
+        sensorOrigin_world_cgP1: np.ndarray,
+    ) -> None:
+        """The initialization method.
+
+        :param name: The sensor's name, which is also its MuJoCo site's.
+        :param sensor_type: "imu" or "gps".
+        :param body: The CAD body (the part) it is mounted on.
+        :param sensorOrigin_part_partOrigin: A (3,) ndarray of floats, the position of
+            the sensor's origin relative to the part's origin, in the part's axes, in
+            meters.
+        :param angles_part_to_sensor_izyx: A (3,) ndarray of floats, the angles
+            describing the orientation of the sensor's axes relative to the part's axes
+            using an intrinsic zy'x" sequence, in degrees.
+        :param sample_rate_hz: Its sample rate, in hertz.
+        :param sensor_names: Its MuJoCo sensors' names, by reading.
+        :param model: The compiled model, where its MuJoCo sensors are.
+        :param sensorOrigin_world_cgP1: A (3,) ndarray of floats, the position of the
+            sensor's origin relative to CgP1, in MuJoCo's world axes, with the wings
+            level, in meters.
+        :return: None
+        """
+        self._name = name
+        self._type = sensor_type
+        self._body = body
+        self._sensorOrigin_part_partOrigin = np.array(
+            sensorOrigin_part_partOrigin, dtype=float
+        )
+        self._sensorOrigin_part_partOrigin.flags.writeable = False
+        self._angles_part_to_sensor_izyx = np.array(
+            angles_part_to_sensor_izyx, dtype=float
+        )
+        self._angles_part_to_sensor_izyx.flags.writeable = False
+        self._sample_rate_hz = float(sample_rate_hz)
+        self._sensor_names = dict(sensor_names)
+        # Where each reading is in MjData.sensordata.
+        self._slices = {
+            reading: slice(
+                int(model.sensor(sensor_name).adr[0]),
+                int(
+                    model.sensor(sensor_name).adr[0] + model.sensor(sensor_name).dim[0]
+                ),
+            )
+            for reading, sensor_name in sensor_names.items()
+        }
+        self._sensorOrigin_world_cgP1 = np.array(sensorOrigin_world_cgP1, dtype=float)
+        self._sensorOrigin_world_cgP1.flags.writeable = False
+
+    def readings(self, data: mujoco.MjData) -> dict[str, np.ndarray]:
+        """Returns the sensor's readings from a MjData whose sensors MuJoCo has computed
+        (for example by mj_forward or mj_step).
+
+        :param data: The MjData.
+        :return: Each reading (a copy), by name. See robot_description's module
+            docstring for their axes and units.
+        """
+        return {
+            reading: np.array(data.sensordata[part], dtype=float)
+            for reading, part in self._slices.items()
+        }
+
+    # --- Immutable: read only properties ---
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def type(self) -> str:
+        return self._type
+
+    @property
+    def body(self) -> str:
+        return self._body
+
+    @property
+    def sensorOrigin_part_partOrigin(self) -> np.ndarray:
+        return self._sensorOrigin_part_partOrigin
+
+    @property
+    def angles_part_to_sensor_izyx(self) -> np.ndarray:
+        return self._angles_part_to_sensor_izyx
+
+    @property
+    def sample_rate_hz(self) -> float:
+        return self._sample_rate_hz
+
+    @property
+    def sensor_names(self) -> dict[str, str]:
+        return dict(self._sensor_names)
+
+    @property
+    def sensorOrigin_world_cgP1(self) -> np.ndarray:
+        return self._sensorOrigin_world_cgP1
+
+
 class RobotDescription:
     """A class used to load a robot's MuJoCo model from its CAD export and Ptera
     Software's overlay.
@@ -1262,6 +1564,9 @@ class RobotDescription:
         "_snaps",
         "_mass_report",
         "_cgP1_world_worldOrigin",
+        "_sensors_path",
+        "_sensors",
+        "_sensor_report",
     )
 
     def __init__(self, overlay_path: str | Path) -> None:
@@ -1294,6 +1599,10 @@ class RobotDescription:
                 f"there (it isn't in version control)."
             )
         spec = mujoco.MjSpec.from_file(str(mjcf_path))
+
+        # Zero gravity: gravity belongs to each run (an OperatingPoint's g_E), so
+        # whoever runs the model sets it, not the CAD export's default.
+        spec.option.gravity = np.zeros(3)
 
         # The base body, which gets the free joint.
         base_body = str(_require(overlay, "base_body", str, where))
@@ -1419,6 +1728,15 @@ class RobotDescription:
                 )
             )
 
+        # The sensors, if the overlay has a sensors file.
+        sensors_path = None
+        sensor_inputs: list[
+            tuple[str, str, str, np.ndarray, np.ndarray, float, dict[str, str]]
+        ] = []
+        if "sensors_path" in overlay:
+            sensors_path = folder / str(_require(overlay, "sensors_path", str, where))
+            sensor_inputs = _add_sensors(spec, sensors_path)
+
         # Compile the model, and build each drive's MuJoCoCrankLinkageJoints on it.
         model = spec.compile()
         drives = []
@@ -1480,6 +1798,51 @@ class RobotDescription:
             axis=0
         ) / masses.sum()
 
+        # Each sensor, with its place in the same pose (the wings level), from the world
+        # origin and from CgP1, reported on every load so a typo in an offset is seen.
+        sensors = []
+        sensor_report = []
+        for (
+            sensor_name,
+            sensor_type,
+            body_name,
+            sensorOrigin_part_partOrigin,
+            angles_part_to_sensor_izyx,
+            sample_rate_hz,
+            sensor_names,
+        ) in sensor_inputs:
+            sensorOrigin_world_worldOrigin = np.array(
+                data.site_xpos[model.site(sensor_name).id], dtype=float
+            )
+            sensorOrigin_world_cgP1 = (
+                sensorOrigin_world_worldOrigin - cgP1_world_worldOrigin
+            )
+            sensors.append(
+                RobotSensor(
+                    sensor_name,
+                    sensor_type,
+                    body_name,
+                    sensorOrigin_part_partOrigin,
+                    angles_part_to_sensor_izyx,
+                    sample_rate_hz,
+                    sensor_names,
+                    model,
+                    sensorOrigin_world_cgP1,
+                )
+            )
+            sensor_report.append(
+                f'{sensor_type} "{sensor_name}" ({sample_rate_hz:g} Hz) on '
+                f"{body_name}: at {_millimeters(sensorOrigin_world_worldOrigin)} mm from "
+                f"the world origin, {_millimeters(sensorOrigin_world_cgP1)} mm from "
+                f"CgP1"
+            )
+        if sensor_report:
+            warnings.warn(
+                "The robot model's sensors (in MuJoCo's world axes, with the wings "
+                "level):\n" + "\n".join(f"  {line}" for line in sensor_report),
+                stacklevel=2,
+            )
+
         self._overlay_path = overlay_path
         self._mjcf_path = mjcf_path
         self._base_body = base_body
@@ -1489,6 +1852,9 @@ class RobotDescription:
         self._mass_report = tuple(mass_report)
         self._cgP1_world_worldOrigin = np.asarray(cgP1_world_worldOrigin, dtype=float)
         self._cgP1_world_worldOrigin.flags.writeable = False
+        self._sensors_path = sensors_path
+        self._sensors = tuple(sensors)
+        self._sensor_report = tuple(sensor_report)
 
     # --- Immutable: read only properties ---
     @property
@@ -1522,3 +1888,15 @@ class RobotDescription:
     @property
     def cgP1_world_worldOrigin(self) -> np.ndarray:
         return self._cgP1_world_worldOrigin
+
+    @property
+    def sensors_path(self) -> Path | None:
+        return self._sensors_path
+
+    @property
+    def sensors(self) -> tuple[RobotSensor, ...]:
+        return self._sensors
+
+    @property
+    def sensor_report(self) -> tuple[str, ...]:
+        return self._sensor_report

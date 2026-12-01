@@ -1,0 +1,37 @@
+{
+  "description": "The FAAV's sensors, for its MuJoCo robot model (faav_mujoco_overlay.json). Each sensor is mounted on a CAD body (a part). offset_m is the position of the sensor's origin relative to the part's origin, in the part's axes, in meters, and angles_izyx_deg are the angles describing the orientation of the sensor's axes relative to the part's axes using an intrinsic zy'x\" sequence, in degrees. With both zero the sensor is at the part's origin with the part's axes. Neither part's frame is the airframe's FRD axes in the current export (each has z up and x and y swapped), and neither origin is the chip's or the antenna's, so set the offsets to the IMU chip's and the GPS antenna's real places and axes when known. Moving a sensor here moves only where it measures, not the part's mass.",
+  "sensors": [
+    {
+      "name": "imu",
+      "type": "imu",
+      "body": "PCB_v3_box_2",
+      "offset_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "angles_izyx_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sample_rate_hz": 1000
+    },
+    {
+      "name": "gps",
+      "type": "gps",
+      "body": "ELT0169-GNSS-Box_2",
+      "offset_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "angles_izyx_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "sample_rate_hz": 10
+    }
+  ]
+}
