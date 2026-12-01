@@ -21,26 +21,46 @@ the export's own float precision: the loader moves the link's bodies by that muc
 every dimension is exactly the file's (the linkage then stays exact to round off), and
 warns, listing what it moved.
 
-The overlay's format (format_version 1), with paths relative to the overlay
-file:
+The overlay's format (format_version 1). Paths are relative to the overlay file.
 
-- "format_version": 1.
-- "mjcf_path": the CAD export's MJCF file.
-- "cad_axes": the CAD's design axes, which must be "FRD", the abbreviation for body axes
-(front, right, down) defined in docs/AXES_POINTS_AND_FRAMES.md (x forward, y right, z down,
-the same directions as Ptera Software's body axes).
-- "base_body": the name of the body the free joint goes on (the airframe).
-- "removed_equalities": the names of the export's equality constraints to remove.
-- "welded_joints": the names of the joints to weld at their CAD pose.
-- "drives": a list, one entry per motor and crank linkage, each with:
-- "name": the drive's name.
-- "side": "left" or "right", the side of the wing its linkage drives. It sets the
-CrankLinkage's outboard direction (-y or +y in body axes; up is -z for both).
-- "crank_linkage_path": the crank linkage file.
-- "powertrain_path": the powertrain file (its gearbox's gear_ratio is used).
-- "joints": the CAD's joint names for "gearbox_crank", "link_on_wing_crank",
-"link_on_gearbox_crank", and "wing", and optionally "mirrored_wing" (a wing driven
-through a 1:1 gear mesh).
+The overlay's top level entries. "format_version" is 1. "mjcf_path" is the CAD export's
+MJCF file. "cad_axes" is the CAD's design axes, which must be "FRD", the abbreviation
+for body axes (front, right, down) defined in docs/AXES_POINTS_AND_FRAMES.md: x forward,
+y right, z down, the same directions as Ptera Software's body axes. "base_body" is the
+name of the body the free joint goes on (the airframe). "removed_equalities" lists the
+names of the export's equality constraints to remove, and "welded_joints" the names of
+the joints to weld at their CAD pose. "drives" lists the drives, one per motor and crank
+linkage.
+
+Each drive's entries. "name" is the drive's name. "side" is "left" or "right", the side
+of the wing its linkage drives, which sets the CrankLinkage's outboard direction (-y or
++y in body axes; up is -z for both). "crank_linkage_path" is its crank linkage file, and
+"powertrain_path" its powertrain file (its gearbox's gear_ratio, and its motor's rotor
+inertia, mass, and center of mass offset). "joints" holds the CAD's joint names for
+"gearbox_crank", "link_on_wing_crank", "link_on_gearbox_crank", and "wing", and
+optionally "mirrored_wing" (a wing driven through a 1:1 gear mesh).
+
+A drive's optional "rotor" block splits the CAD's one piece motor into a stator and a
+spinning rotor body: "motor_body" is the CAD motor body, "gearbox_body" is the gearbox
+body (it marks which way along the motor's axis the output is), and "direction" is 1 if
+the rotor turns the same way as the gearbox crank in the flap plane, or -1 if not.
+
+A drive's optional "wings" list gives each wing's masses, one entry per wing it flaps.
+"joint" is "wing" or "mirrored_wing", which wing it is. "parameters_path" is the wing's
+mass and springs file (for example faav_small_wing_mujoco.json), with each part's mass
+and flap inertia. "root_body" is the CAD body whose frame is the wing's: its origin is
+the leading edge root, its x axis along the span, and its y axis aft. "leading_edge" and
+"membrane" each name the part's CAD "body" and its "mass_source": "cad" keeps the CAD's
+mass and inertia, and "cad_shape" keeps the CAD's shape and center of mass with the
+parameter file's mass (the inertia scaled with it). A "mass_kg" or "flap_inertia_kg_m2"
+of NaN in the parameter file (JSON's NaN token, which Python's json module reads) means
+the file gives none. That is allowed with "cad", which doesn't use the file's mass, and
+is reported as not given, but a NaN "mass_kg" with "cad_shape" raises a ValueError,
+since there is no mass to scale to. Every load warns with a report of each part's CAD
+and parameter file masses and inertias about the hinge, and the motor's split.
+
+The model's CgP1 marker is computed: the robot's center of mass with every drive's wings
+level (flap angle zero) on the upstroke.
 
 Vector-valued names here follow docs/AXES_POINTS_AND_FRAMES.md, with the informal
 lowercase IDs that _mujoco_crank_linkage_joints.py defines: world (MuJoCo's world axes,
@@ -560,6 +580,582 @@ def _snap_linkage(
     return report
 
 
+def _numbers(values: Any) -> str:
+    """Returns numbers as an MJCF attribute string, to full precision.
+
+    :param values: The numbers (an iterable of numbers).
+    :return: The space separated string.
+    """
+    return " ".join(f"{float(value):.17g}" for value in values)
+
+
+def _world_tensor(
+    model: mujoco.MjModel, data: mujoco.MjData, body_id: int
+) -> np.ndarray:
+    """Returns a body's inertia tensor about its center of mass, in world axes.
+
+    :param model: The compiled model.
+    :param data: Its data, with forward kinematics run.
+    :param body_id: The body's index.
+    :return: A (3,3) ndarray of floats representing the tensor, in kg*m^2.
+    """
+    # The body's principal axes (the passive rotation from them to world axes) and its
+    # principal moments.
+    R_pas_principal_to_world = data.ximat[body_id].reshape(3, 3)
+    return np.asarray(
+        R_pas_principal_to_world
+        @ np.diag(model.body_inertia[body_id])
+        @ R_pas_principal_to_world.T,
+        dtype=float,
+    )
+
+
+def _inertia_about_axis(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    body_id: int,
+    axisPoint_world_worldOrigin: np.ndarray,
+    axisDirection_world: np.ndarray,
+) -> float:
+    """Returns a body's moment of inertia about an axis line (its own inertia about the
+    parallel line through its center of mass, plus the parallel axis term).
+
+    :param model: The compiled model.
+    :param data: Its data, with forward kinematics run.
+    :param body_id: The body's index.
+    :param axisPoint_world_worldOrigin: A (3,) ndarray of floats representing a point on
+        the axis (in world axes, relative to the world origin), in meters.
+    :param axisDirection_world: A (3,) ndarray of floats representing the axis's unit
+        direction (in world axes).
+    :return: The moment of inertia, in kg*m^2.
+    """
+    # The body's inertia tensor about its own center of mass, in world axes.
+    tensor_world = _world_tensor(model, data, body_id)
+
+    # The position of the body's center of mass relative to the given point on the axis
+    # (in world axes). It may have a component along the axis, which doesn't count.
+    offset_world = data.xipos[body_id] - axisPoint_world_worldOrigin
+
+    # Remove the component along the axis, which leaves the center of mass's
+    # perpendicular offset from the axis line. Its length is the parallel axis theorem's
+    # distance.
+    offset_world = (
+        offset_world - (offset_world @ axisDirection_world) * axisDirection_world
+    )
+
+    # The first term is the inertia about the line through the center of mass parallel
+    # to the axis (the tensor projected onto the axis's direction). The second is the
+    # parallel axis term, the mass times the squared perpendicular distance.
+    return float(
+        axisDirection_world @ tensor_world @ axisDirection_world
+        + model.body_mass[body_id] * (offset_world @ offset_world)
+    )
+
+
+def _add_rotor(
+    spec: mujoco.MjSpec,
+    drive_name: str,
+    rotor_entry: dict[str, Any],
+    powertrain_path: Path,
+    gearbox_crank_joint: str,
+    entry_where: str,
+) -> tuple[str, float, list[str]]:
+    """Splits a drive's CAD motor body into a stator and a spinning rotor body.
+
+    It exists because the CAD's motor is one rigid part (rotor and stator together,
+    welded to the airframe), while the rotor spins at gear_ratio times the gearbox
+    crank, so its inertia must be a separate, spinning body for the motor's load, the
+    reaction torque on the airframe when it speeds up, and its gyroscopic torque.
+    Without the subtraction from the motor body, the rotor would count twice.
+
+    The rotor body is the spinning group (the powertrain file's rotor_inertia_kg_m2
+    about the motor's axis and half that across it, rotor_mass_kg, and its center of
+    mass rotor_center_of_mass_offset_m along the axis from the motor body's center of
+    mass, positive toward the gearbox body, the output side). It is built from MJCF text
+    and attached to the motor body, because MjSpec's Python bindings drop an inertial
+    frame's orientation set on a new body. The motor body becomes the stator: the
+    motor's mass, center of mass, and tensor minus the rotor's, with both parallel axis
+    terms, so the whole robot's mass properties are unchanged. Without a rotor mass in
+    the powertrain file, the rotor body carries a token 1e-6 kg, the motor's whole mass
+    stays in the stator, and the report says so.
+
+    :param spec: The MjSpec, changed in place.
+    :param drive_name: The drive's name, for the rotor's body and joint names.
+    :param rotor_entry: The overlay drive's "rotor" block.
+    :param powertrain_path: The drive's powertrain file.
+    :param gearbox_crank_joint: The drive's gearbox crank hinge, whose axis the rotor's
+        is parallel to.
+    :param entry_where: Where the drive came from, for error messages.
+    :return: A tuple of the rotor hinge's name, the rotor's direction (1.0 or -1.0), and
+        the report's lines.
+    """
+    # Read and check the overlay's rotor block: the CAD's motor body, the gearbox body
+    # (which only marks which end of the motor is the output side), and the rotor's
+    # direction against the gearbox crank's (the gearbox's sign).
+    where = f"{entry_where}'s rotor"
+    motor_body = _require(rotor_entry, "motor_body", str, where)
+    gearbox_body = _require(rotor_entry, "gearbox_body", str, where)
+    direction = float(_require(rotor_entry, "direction", (int, float), where))
+    if direction not in (1.0, -1.0):
+        raise ValueError(f'{where}\'s "direction" must be 1 or -1, got {direction}.')
+    for name in (motor_body, gearbox_body):
+        if spec.body(name) is None:
+            raise ValueError(f'The CAD export has no body named "{name}".')
+
+    # Read the rotor's values from the powertrain file's motor block. The inertia is
+    # required. The mass and its offset are optional (null until the rotor is weighed).
+    motor_file = _require(
+        _read_json(powertrain_path, "powertrain file"),
+        "motor",
+        dict,
+        f"The powertrain file {powertrain_path}",
+    )
+    file_where = f"The powertrain file {powertrain_path}'s motor"
+    rotor_inertia = float(
+        _require(motor_file, "rotor_inertia_kg_m2", (int, float), file_where)
+    )
+    rotor_mass = motor_file.get("rotor_mass_kg")
+    rotor_offset = motor_file.get("rotor_center_of_mass_offset_m")
+
+    # Compile the model as it is so far and pose it at the reference pose, so the CAD
+    # motor's mass properties and the hinge's axis can be read in world axes.
+    pose = _ReferencePose(spec)
+    model, data = pose.model, pose.data
+    motor_id = model.body(motor_body).id
+
+    # The motor's axis is taken parallel to the gearbox crank's hinge, because the CAD's
+    # motor is one part with no axis of its own.
+    axis_world = np.asarray(
+        data.xaxis[model.joint(gearbox_crank_joint).id], dtype=float
+    ).copy()
+
+    # The motor's and the gearbox's centers of mass. The gearbox's only gives the output
+    # side: the axis is pointed toward it, so a positive rotor offset moves the rotor's
+    # center of mass toward the output.
+    motorCom_world_worldOrigin = data.xipos[motor_id].copy()
+    gearboxCom_world_worldOrigin = data.xipos[model.body(gearbox_body).id]
+    toward_output_world = (
+        np.sign(
+            (gearboxCom_world_worldOrigin - motorCom_world_worldOrigin) @ axis_world
+        )
+        * axis_world
+    )
+
+    # The whole CAD motor's mass and its tensor about its center of mass, which the
+    # rotor and the stator must sum back to.
+    motor_mass = float(model.body_mass[motor_id])
+    motor_tensor_world = _world_tensor(model, data, motor_id)
+
+    def parallel_axis(offset_world: np.ndarray) -> np.ndarray:
+        # The parallel axis term for a unit mass at an offset: |r|^2 I - r r'.
+        return np.asarray(
+            (offset_world @ offset_world) * np.eye(3, dtype=float)
+            - np.outer(offset_world, offset_world),
+            dtype=float,
+        )
+
+    report = []
+    if rotor_mass is None:
+        # No rotor mass: a token mass at the motor's center of mass (MuJoCo needs a
+        # moving body to have mass), and the motor's whole mass stays in the stator. The
+        # token mass is the only change to the robot's mass, 1 mg.
+        rotor_mass_used = 1e-6
+        rotorCom_world_worldOrigin = motorCom_world_worldOrigin.copy()
+        stator_mass = motor_mass
+        statorCom_world_worldOrigin = motorCom_world_worldOrigin.copy()
+        report.append(
+            "no rotor_mass_kg in the powertrain file, so the motor's whole mass stays "
+            "in the stator"
+        )
+    else:
+        # The rotor's center of mass is on the axis, offset from the motor's center of
+        # mass toward the output side (no offset if the file gives none).
+        rotor_mass_used = float(rotor_mass)
+        rotorCom_world_worldOrigin = (
+            motorCom_world_worldOrigin
+            + float(rotor_offset or 0.0) * toward_output_world
+        )
+        # The stator is what's left of the motor's mass, which must be positive.
+        stator_mass = motor_mass - rotor_mass_used
+        if stator_mass <= 0.0:
+            raise ValueError(
+                f"The rotor's mass ({rotor_mass_used * 1e3:.3f} g) isn't less than the CAD "
+                f'motor body "{motor_body}"\'s ({motor_mass * 1e3:.3f} g).'
+            )
+        # The stator's center of mass is placed so the two parts' mass weighted mean is
+        # the motor's center of mass: motor_mass * motorCom = rotor_mass * rotorCom +
+        # stator_mass * statorCom, solved for statorCom.
+        statorCom_world_worldOrigin = (
+            motor_mass * motorCom_world_worldOrigin
+            - rotor_mass_used * rotorCom_world_worldOrigin
+        ) / stator_mass
+
+    # The rotor's own tensor about its center of mass: rotor_inertia about the axis (the
+    # outer product projects onto it), and half that about every axis across it (the
+    # identity minus the outer product projects onto the plane across it). It is in
+    # world axes only so it can be subtracted from the motor's world axes tensor below.
+    # The rotor body doesn't take this tensor: it gets the same inertia in principal
+    # form with a quaternion (see where the rotor body is built), because MjSpec drops
+    # an inertial's orientation on a new body.
+    rotor_tensor_world = rotor_inertia * np.outer(axis_world, axis_world) + 0.5 * (
+        rotor_inertia * (np.eye(3, dtype=float) - np.outer(axis_world, axis_world))
+    )
+
+    # The stator's tensor about its center of mass: the motor's about its center of
+    # mass, minus the rotor's own, minus both parallel axis terms about the motor's
+    # center of mass (so the two parts sum back to the motor).
+    stator_tensor_world = motor_tensor_world - rotor_tensor_world
+    if rotor_mass is not None:
+        # With no rotor mass, both parts sit at the motor's center of mass, so both
+        # parallel axis terms are zero and are skipped.
+        stator_tensor_world = (
+            stator_tensor_world
+            - rotor_mass_used
+            * parallel_axis(rotorCom_world_worldOrigin - motorCom_world_worldOrigin)
+            - stator_mass
+            * parallel_axis(statorCom_world_worldOrigin - motorCom_world_worldOrigin)
+        )
+
+    # A physical inertia tensor has positive principal moments, each no larger than the
+    # other two summed (the triangle inequality, with a small allowance for round off).
+    # A rotor larger than the motor part means the powertrain file and the CAD disagree.
+    moments = np.linalg.eigvalsh(stator_tensor_world)
+    if moments.min() <= 0.0 or 2.0 * moments.max() > moments.sum() * (1.0 + 1e-9):
+        raise ValueError(
+            f'The rotor\'s inertia or mass is too large for the CAD motor body "{motor_body}": '
+            f"the stator left over isn't a physical inertia (principal moments {moments})."
+        )
+
+    # Write the stator into the CAD motor body, which becomes the stator. MuJoCo stores
+    # a body's inertial (its center of mass ipos and its fullinertia) in the body's own
+    # frame, not in world axes, so the world axes values above are turned into the motor
+    # body's frame first. The world axes are only a snapshot at the reference pose; a
+    # tensor in the body's frame turns with the body during a run, and MuJoCo turns it
+    # into world axes each step.
+    #
+    # The passive rotation from the motor body's frame to world axes. A body's xmat has
+    # the body's axes as its columns, in world axes.
+    R_pas_motorBody_to_world = data.xmat[motor_id].reshape(3, 3)
+    # The motor body's origin relative to the world origin, in world axes.
+    motorBodyOrigin_world_worldOrigin = data.xpos[motor_id]
+    # The stator's tensor about its center of mass in the motor body's frame: R' T R
+    # turns a tensor from world axes into the body's frame.
+    stator_tensor_motorBody = (
+        R_pas_motorBody_to_world.T @ stator_tensor_world @ R_pas_motorBody_to_world
+    )
+    # The stator's center of mass relative to the motor body's origin, in the motor
+    # body's frame: R' r turns an offset from world axes into the body's frame.
+    statorCom_motorBody_motorBodyOrigin = R_pas_motorBody_to_world.T @ (
+        statorCom_world_worldOrigin - motorBodyOrigin_world_worldOrigin
+    )
+    motor = spec.body(motor_body)
+    motor.mass = stator_mass
+    motor.ipos = statorCom_motorBody_motorBodyOrigin
+    # Setting fullinertia here is safe because the motor body is an existing body that
+    # already has an inertial: MjSpec keeps its orientation. (On a new body, MjSpec
+    # drops it, which is why the rotor below is built differently.) MuJoCo's fullinertia
+    # order is Ixx, Iyy, Izz, Ixy, Ixz, Iyz.
+    motor.fullinertia = [
+        stator_tensor_motorBody[0, 0],
+        stator_tensor_motorBody[1, 1],
+        stator_tensor_motorBody[2, 2],
+        stator_tensor_motorBody[0, 1],
+        stator_tensor_motorBody[0, 2],
+        stator_tensor_motorBody[1, 2],
+    ]
+
+    # The rotor body, from MJCF text, attached to the motor body at the rotor's center
+    # of mass, with its inertial frame's z axis along the motor's axis.
+    #
+    # Why not rotor_tensor_world: the rotor is a new body, and MuJoCo 3.15's MjSpec
+    # Python bindings drop an inertial's orientation (fullinertia, iquat) on a new body,
+    # which would put rotor_inertia across the rotor instead of about its axis. MJCF
+    # text keeps the orientation, so the rotor's inertia is written in principal form,
+    # diag(half, half, rotor_inertia), with a quaternion that turns its z axis onto the
+    # motor's axis. That is the same tensor as rotor_tensor_world: turned by the
+    # quaternion, it is rotor_inertia / 2 * (identity + n n') with n the axis. The rotor
+    # body is attached through a frame with the motor body's orientation (below), so the
+    # rotor body's frame has the motor body's axes, and the quaternion and the hinge's
+    # axis are given in the motor body's frame.
+
+    # The motor's axis in the motor body's frame.
+    axis_motorBody = R_pas_motorBody_to_world.T @ axis_world
+    # The quaternion that turns the inertial frame's z axis onto the motor's axis, so
+    # the diagonal inertia below (z last) puts rotor_inertia about the motor's axis.
+    quat = np.zeros(4, dtype=float)
+    mujoco.mju_quatZ2Vec(quat, axis_motorBody)
+    # The names are the drive's, so two drives' rotors don't collide.
+    rotor_body = f"{drive_name}_rotor"
+    rotor_joint = f"{drive_name}_rotor_hinge"
+    # The body's origin is the rotor's center of mass (the frame below puts it there),
+    # so the inertial sits at its origin, and the hinge's axis is the motor's.
+    rotor_xml = (
+        f'<mujoco><worldbody><body name="{rotor_body}">'
+        f'<inertial pos="0 0 0" quat="{_numbers(quat)}" mass="{_numbers([rotor_mass_used])}" '
+        f'diaginertia="{_numbers([0.5 * rotor_inertia, 0.5 * rotor_inertia, rotor_inertia])}"/>'
+        f'<joint name="{rotor_joint}" type="hinge" axis="{_numbers(axis_motorBody)}"/>'
+        "</body></worldbody></mujoco>"
+    )
+    # The rotor's center of mass relative to the motor body's origin, in the motor
+    # body's frame.
+    rotorCom_motorBody_motorBodyOrigin = R_pas_motorBody_to_world.T @ (
+        rotorCom_world_worldOrigin - motorBodyOrigin_world_worldOrigin
+    )
+    # A frame on the motor body at the rotor's center of mass, with the motor body's
+    # orientation (no turn given), and the rotor body attached to it, so the rotor is
+    # the motor body's child and moves with the airframe.
+    frame = motor.add_frame(pos=rotorCom_motorBody_motorBodyOrigin)
+    frame.attach_body(mujoco.MjSpec.from_string(rotor_xml).body(rotor_body), "", "")
+    report.append(
+        f"the motor ({motor_mass * 1e3:.3f} g) split into a stator ({stator_mass * 1e3:.3f} g) "
+        f"and a rotor ({rotor_mass_used * 1e3:.3f} g, {rotor_inertia:.4e} kg*m^2 about its axis)"
+    )
+    return rotor_joint, direction, report
+
+
+def _positive_or_nan(mapping: dict[str, Any], key: str, where: str) -> float:
+    """Returns a required entry of a parsed JSON object that must be a positive finite
+    number or NaN.
+
+    It exists because a wing parameter file marks a mass or inertia it doesn't give with
+    NaN, and the loader then uses the CAD's value.
+
+    :param mapping: The parsed JSON object.
+    :param key: The entry's key.
+    :param where: Where the object came from, for error messages.
+    :return: The number, which is NaN if the file gives NaN.
+    """
+    value = _require(mapping, key, (int, float), where)
+    # A JSON true or false is a Python bool, which is an int, so reject it by name.
+    if isinstance(value, bool) or not (
+        np.isnan(value) or (np.isfinite(value) and value > 0.0)
+    ):
+        raise ValueError(f'{where}\'s "{key}" must be a positive number or NaN.')
+    return float(value)
+
+
+def _grams(mass_kg: float) -> str:
+    """Returns a mass in grams for the mass report, or "no mass" for NaN.
+
+    :param mass_kg: The mass, in kilograms, or NaN.
+    :return: The text.
+    """
+    return "no mass" if np.isnan(mass_kg) else f"{mass_kg * 1e3:.3f} g"
+
+
+def _kg_m2(inertia_kg_m2: float) -> str:
+    """Returns an inertia for the mass report, or "no inertia" for NaN.
+
+    :param inertia_kg_m2: The inertia, in kg*m^2, or NaN.
+    :return: The text.
+    """
+    return "no inertia" if np.isnan(inertia_kg_m2) else f"{inertia_kg_m2:.4e} kg*m^2"
+
+
+def _set_wing_masses(
+    spec: mujoco.MjSpec,
+    wing_entry: dict[str, Any],
+    hinge_joint: str,
+    folder: Path,
+    entry_where: str,
+) -> tuple[str, list[str]]:
+    """Sets a wing's two parts' masses from their sources, and reports them against the
+    wing parameter file's.
+
+    It exists because the CAD's wing masses may not be reliable (their materials'
+    densities), while the CAD defines each part's shape well, so each part can keep the
+    CAD's mass ("cad") or keep the CAD's shape and center of mass with the parameter
+    file's mass ("cad_shape": the mass scaled to the file's part mass, and the inertia
+    scaled with it, since a uniform density's inertia is proportional to its mass). A
+    file mass of NaN means the file gives none, which "cad" allows, but "cad_shape"
+    raises a ValueError for, rather than quietly falling back to the CAD's mass.
+
+    :param spec: The MjSpec, changed in place.
+    :param wing_entry: The overlay drive's wing block.
+    :param hinge_joint: The wing's hinge, about which the inertias are reported.
+    :param folder: The overlay's folder, for the wing parameter file's path.
+    :param entry_where: Where the wing came from, for error messages.
+    :return: A tuple of the wing's leading edge root body's name (whose frame is the
+        wing's: origin at the leading edge root, x along the span, y aft) and the
+        report's lines.
+    """
+    # Read the wing parameter file, whose path is relative to the overlay's folder.
+    parameters_path = folder / _require(wing_entry, "parameters_path", str, entry_where)
+    parameters = _read_json(parameters_path, "wing parameter file")
+
+    # The wing's root body, whose frame the geometry check will compare against the
+    # Ptera Software Wing's. It must exist in the CAD.
+    root_body = str(_require(wing_entry, "root_body", str, entry_where))
+    if spec.body(root_body) is None:
+        raise ValueError(f'The CAD export has no body named "{root_body}".')
+
+    # Compile the model as it is so far and pose it at the reference pose, so the CAD
+    # parts' mass properties and the hinge's line can be read in world axes.
+    pose = _ReferencePose(spec)
+    model, data = pose.model, pose.data
+
+    # The hinge's line: a point on it (its anchor) and its unit direction. The inertias
+    # are reported about it, as the parameter file gives them.
+    hinge_id = model.joint(hinge_joint).id
+    hingePoint_world_worldOrigin = data.xanchor[hinge_id].copy()
+    hingeDirection_world = data.xaxis[hinge_id].copy()
+
+    report = []
+    for part in ("leading_edge", "membrane"):
+        # Read and check the overlay's block for this part: its CAD body and its mass
+        # source.
+        part_where = f"{entry_where}'s {part}"
+        part_entry = _require(wing_entry, part, dict, entry_where)
+        body_name = str(_require(part_entry, "body", str, part_where))
+        source = str(_require(part_entry, "mass_source", str, part_where))
+        if source not in ("cad", "cad_shape"):
+            raise ValueError(
+                f'{part_where}\'s "mass_source" must be "cad" or "cad_shape", got "{source}".'
+            )
+        if spec.body(body_name) is None:
+            raise ValueError(f'The CAD export has no body named "{body_name}".')
+
+        # Read the parameter file's mass and flap inertia for this part. Each is a
+        # positive number, or NaN for not given.
+        file_part = _require(
+            parameters, part, dict, f"The wing parameter file {parameters_path}"
+        )
+        file_where = f"{parameters_path}'s {part}"
+        file_mass = _positive_or_nan(file_part, "mass_kg", file_where)
+        file_inertia = _positive_or_nan(file_part, "flap_inertia_kg_m2", file_where)
+
+        # The CAD part's own mass, and its inertia about the hinge's line.
+        body_id = model.body(body_name).id
+        cad_mass = float(model.body_mass[body_id])
+        cad_inertia = _inertia_about_axis(
+            model, data, body_id, hingePoint_world_worldOrigin, hingeDirection_world
+        )
+
+        # "cad" keeps the CAD's values (the file's may be NaN, since they're only
+        # reported).
+        used_mass, used_inertia = cad_mass, cad_inertia
+        if source == "cad_shape":
+            # Scaling needs a file mass to scale to. A NaN one is an error, not a quiet
+            # fall back to the CAD's mass, so a missing value is never mistaken for a
+            # scaled one.
+            if np.isnan(file_mass):
+                raise ValueError(
+                    f'{part_where}\'s "mass_source" is "cad_shape", but {file_where}\'s '
+                    f'"mass_kg" is NaN, so there is no mass to scale to. Give the mass, '
+                    f'or use "cad" to keep the CAD\'s.'
+                )
+
+            # Scaling needs a CAD mass to scale from.
+            if cad_mass <= 0.0:
+                raise ValueError(f'The CAD body "{body_name}" has no mass to scale.')
+
+            # Scale the mass to the file's, and the inertia about the center of mass
+            # with it (the center of mass doesn't move), in the body's own frame.
+            scale = file_mass / cad_mass
+
+            # The CAD part's tensor about its center of mass, turned from world axes
+            # into the body's axes (R' T R), since fullinertia is in the body's axes.
+            R_pas_body_to_world = data.xmat[body_id].reshape(3, 3)
+            tensor_body = (
+                R_pas_body_to_world.T
+                @ _world_tensor(model, data, body_id)
+                @ R_pas_body_to_world
+            )
+            tensor_body = scale * tensor_body
+
+            # Write the scaled mass and tensor into the body. Its center of mass (ipos)
+            # stays the CAD's. Setting fullinertia on a body that already has an
+            # inertial keeps its orientation. MuJoCo's fullinertia order is Ixx, Iyy,
+            # Izz, Ixy, Ixz, Iyz.
+            body = spec.body(body_name)
+            body.mass = file_mass
+            body.fullinertia = [
+                tensor_body[0, 0],
+                tensor_body[1, 1],
+                tensor_body[2, 2],
+                tensor_body[0, 1],
+                tensor_body[0, 2],
+                tensor_body[1, 2],
+            ]
+            used_mass = file_mass
+            # The inertia about the hinge scales by the same factor (both its terms do).
+            used_inertia = scale * cad_inertia
+
+        # One line for this part, with the CAD's, the file's, and the used values.
+        report.append(
+            f'{part} ("{body_name}", {source}): CAD {cad_mass * 1e3:.3f} g and '
+            f"{cad_inertia:.4e} kg*m^2 about the hinge, file {_grams(file_mass)} and "
+            f"{_kg_m2(file_inertia)}, used {used_mass * 1e3:.3f} g and "
+            f"{used_inertia:.4e} kg*m^2"
+        )
+    return root_body, report
+
+
+def _level_joint_angle_rad(
+    joints: _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints,
+) -> float:
+    """Returns the gearbox crank joint angle at which a drive's wings are level (flap
+    angle zero) on the upstroke.
+
+    It exists because CgP1 is the robot's center of mass with the wings level, and the
+    wings are level at two gearbox crank angles per turn, one on the upstroke and one on
+    the downstroke, which put the crank and the link in different places. The upstroke
+    is where the flap angle increases as the linkage crank angle (the CrankLinkage's)
+    increases, the direction CrankLinkage's motor trajectories turn the crank, so it is
+    the same choice as CrankLinkage.crank_angles(0.0, upstroke=True), and it doesn't
+    depend on the pose the CAD was exported in.
+
+    :param joints: The drive's MuJoCoCrankLinkageJoints.
+    :return: The joint angle, in radians, in [-pi, pi).
+    """
+    # Sample a full turn of the gearbox crank's joint angle every half degree (721
+    # points, so both ends are -pi and pi), and the flap angle at each.
+    samples_rad = np.linspace(-np.pi, np.pi, 721)
+    flaps_rad = np.array([joints.flap_angle_rad(q) for q in samples_rad], dtype=float)
+
+    # Every joint angle where the flap angle is zero. The flap angle is a smooth
+    # function of the joint angle, so each zero lies in a sample interval where the flap
+    # angle changes sign (or exactly on a sample).
+    roots = []
+    for k in range(len(samples_rad) - 1):
+        if flaps_rad[k] == 0.0:
+            # A sample that is exactly level.
+            roots.append(float(samples_rad[k]))
+        elif flaps_rad[k] * flaps_rad[k + 1] < 0.0:
+            # A sign change: bisect the interval. Each pass halves it and keeps the half
+            # where the sign still changes. 60 passes take half a degree well below a
+            # double's resolution.
+            low, high = float(samples_rad[k]), float(samples_rad[k + 1])
+            for _ in range(60):
+                middle = 0.5 * (low + high)
+                if joints.flap_angle_rad(low) * joints.flap_angle_rad(middle) <= 0.0:
+                    high = middle
+                else:
+                    low = middle
+            roots.append(0.5 * (low + high))
+
+    # Keep the zeros on the upstroke: where the flap angle's derivative with respect to
+    # the linkage crank angle (CrankLinkage's analytical Jacobian) is positive. The
+    # joint angle maps to the linkage crank angle by the drive's handedness and the
+    # gearbox crank hinge's sign, so the joint angle's own direction doesn't matter.
+    upstroke_roots = [
+        q
+        for q in roots
+        if float(joints.linkage.wing_angle_jacobian(joints.linkage_crank_angle_rad(q)))
+        > 0.0
+    ]
+
+    # A crank rocker linkage crosses level once going up and once going down per turn.
+    # Anything else (never level, or level more than once on the upstroke) can't give
+    # one CgP1.
+    if len(upstroke_roots) != 1:
+        raise ValueError(
+            "The drive's wings must be level exactly once on the upstroke over a full "
+            f"gearbox crank turn, but are level {len(upstroke_roots)} times."
+        )
+    return upstroke_roots[0]
+
+
 class RobotDrive:
     """A class used to hold one of a robot's drives: a motor and its crank linkage.
 
@@ -574,6 +1170,8 @@ class RobotDrive:
         "_powertrain_path",
         "_linkage",
         "_joints",
+        "_wing_root_bodies",
+        "_level_gearbox_crank_joint_angle_rad",
     )
 
     def __init__(
@@ -584,6 +1182,8 @@ class RobotDrive:
         powertrain_path: Path,
         linkage: crank_linkage_mod.CrankLinkage,
         joints: _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints,
+        wing_root_bodies: dict[str, str],
+        level_gearbox_crank_joint_angle_rad: float,
     ) -> None:
         """The initialization method.
 
@@ -593,6 +1193,12 @@ class RobotDrive:
         :param powertrain_path: The drive's powertrain file.
         :param linkage: The drive's CrankLinkage.
         :param joints: The drive's MuJoCoCrankLinkageJoints.
+        :param wing_root_bodies: For each wing the drive flaps ("wing", and
+            "mirrored_wing" if it has one) that has a wing block, the name of the CAD
+            body whose frame is the wing's (origin at the leading edge root, x along the
+            span, y aft).
+        :param level_gearbox_crank_joint_angle_rad: The gearbox crank's joint angle at
+            which the wings are level (flap angle zero) on the upstroke, in radians.
         :return: None
         """
         self._name = name
@@ -601,6 +1207,10 @@ class RobotDrive:
         self._powertrain_path = powertrain_path
         self._linkage = linkage
         self._joints = joints
+        self._wing_root_bodies = dict(wing_root_bodies)
+        self._level_gearbox_crank_joint_angle_rad = float(
+            level_gearbox_crank_joint_angle_rad
+        )
 
     # --- Immutable: read only properties ---
     @property
@@ -627,6 +1237,14 @@ class RobotDrive:
     def joints(self) -> _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints:
         return self._joints
 
+    @property
+    def wing_root_bodies(self) -> dict[str, str]:
+        return dict(self._wing_root_bodies)
+
+    @property
+    def level_gearbox_crank_joint_angle_rad(self) -> float:
+        return self._level_gearbox_crank_joint_angle_rad
+
 
 class RobotDescription:
     """A class used to load a robot's MuJoCo model from its CAD export and Ptera
@@ -642,6 +1260,8 @@ class RobotDescription:
         "_model",
         "_drives",
         "_snaps",
+        "_mass_report",
+        "_cgP1_world_worldOrigin",
     )
 
     def __init__(self, overlay_path: str | Path) -> None:
@@ -704,6 +1324,7 @@ class RobotDescription:
             raise ValueError(f"{where} lists no drives.")
         drive_inputs = []
         snaps: list[str] = []
+        mass_report: list[str] = []
         for index, entry in enumerate(drive_entries):
             entry_where = f"{where}'s drive {index}"
             if not isinstance(entry, dict):
@@ -747,8 +1368,55 @@ class RobotDescription:
                 # package's logging set up (the package logger has a NullHandler).
                 warnings.warn(message, stacklevel=2)
                 snaps.append(message)
+            # The rotor: the CAD motor split into a stator and a spinning rotor body.
+            rotor_joint = None
+            rotor_direction = 1.0
+            if "rotor" in entry:
+                rotor_joint, rotor_direction, rotor_report = _add_rotor(
+                    spec,
+                    name,
+                    _require(entry, "rotor", dict, entry_where),
+                    powertrain_path,
+                    joints["gearbox_crank"],
+                    entry_where,
+                )
+                mass_report.extend(
+                    f'drive "{name}" rotor: {line}' for line in rotor_report
+                )
+            # The wings: each part's mass from its source.
+            wing_root_bodies = {}
+            for wing_index, wing_entry in enumerate(entry.get("wings", [])):
+                wing_where = f"{entry_where}'s wing {wing_index}"
+                if not isinstance(wing_entry, dict):
+                    raise ValueError(f"{wing_where} must be a JSON object.")
+                joint_key = str(_require(wing_entry, "joint", str, wing_where))
+                if (
+                    joint_key not in ("wing", "mirrored_wing")
+                    or joint_key not in joints
+                ):
+                    raise ValueError(
+                        f'{wing_where}\'s "joint" must be "wing" or "mirrored_wing" (one '
+                        f'of the drive\'s joints), got "{joint_key}".'
+                    )
+                root_body, wing_report = _set_wing_masses(
+                    spec, wing_entry, joints[joint_key], folder, wing_where
+                )
+                wing_root_bodies[joint_key] = root_body
+                mass_report.extend(
+                    f'drive "{name}" {joint_key} {line}' for line in wing_report
+                )
             drive_inputs.append(
-                (name, side, crank_linkage_path, powertrain_path, linkage, joints)
+                (
+                    name,
+                    side,
+                    crank_linkage_path,
+                    powertrain_path,
+                    linkage,
+                    joints,
+                    rotor_joint,
+                    rotor_direction,
+                    wing_root_bodies,
+                )
             )
 
         # Compile the model, and build each drive's MuJoCoCrankLinkageJoints on it.
@@ -761,6 +1429,9 @@ class RobotDescription:
             powertrain_path,
             linkage,
             joints,
+            rotor_joint,
+            rotor_direction,
+            wing_root_bodies,
         ) in drive_inputs:
             drive_joints = _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints(
                 model,
@@ -772,6 +1443,8 @@ class RobotDescription:
                 outboard_direction=_OUTBOARD_DIRECTIONS[side],
                 up_direction=_UP_DIRECTION,
                 mirrored_wing_joint=joints.get("mirrored_wing"),
+                rotor_joint=rotor_joint,
+                rotor_direction=rotor_direction,
             )
             drives.append(
                 RobotDrive(
@@ -781,8 +1454,31 @@ class RobotDescription:
                     powertrain_path,
                     linkage,
                     drive_joints,
+                    wing_root_bodies,
+                    _level_joint_angle_rad(drive_joints),
                 )
             )
+
+        # The mass report, a warning on every load (decided), so the CAD's and the
+        # parameter files' masses are seen side by side.
+        if mass_report:
+            warnings.warn(
+                "The robot model's masses (CAD against parameter files):\n"
+                + "\n".join(f"  {line}" for line in mass_report),
+                stacklevel=2,
+            )
+
+        # CgP1: the robot's center of mass with every drive's wings level.
+        data = mujoco.MjData(model)
+        for drive in drives:
+            data.qpos[drive.joints.qpos_indices] = drive.joints.joint_angles(
+                drive.level_gearbox_crank_joint_angle_rad
+            )
+        mujoco.mj_kinematics(model, data)
+        masses = model.body_mass[1:]
+        cgP1_world_worldOrigin = (masses[:, None] * data.xipos[1:]).sum(
+            axis=0
+        ) / masses.sum()
 
         self._overlay_path = overlay_path
         self._mjcf_path = mjcf_path
@@ -790,6 +1486,9 @@ class RobotDescription:
         self._model = model
         self._drives = tuple(drives)
         self._snaps = tuple(snaps)
+        self._mass_report = tuple(mass_report)
+        self._cgP1_world_worldOrigin = np.asarray(cgP1_world_worldOrigin, dtype=float)
+        self._cgP1_world_worldOrigin.flags.writeable = False
 
     # --- Immutable: read only properties ---
     @property
@@ -815,3 +1514,11 @@ class RobotDescription:
     @property
     def snaps(self) -> tuple[str, ...]:
         return self._snaps
+
+    @property
+    def mass_report(self) -> tuple[str, ...]:
+        return self._mass_report
+
+    @property
+    def cgP1_world_worldOrigin(self) -> np.ndarray:
+        return self._cgP1_world_worldOrigin

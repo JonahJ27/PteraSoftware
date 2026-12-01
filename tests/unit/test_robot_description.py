@@ -201,5 +201,421 @@ class TestRobotDescriptionOverlayChecks(_TemporaryFolderTestCase):
             self.load(drive_changes={"side": "right"})
 
 
+def _mass_properties(
+    model: mujoco.MjModel,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Returns a model's total mass, center of mass, and inertia tensor about its center
+    of mass (in world axes), at its reference pose, from the compiled bodies."""
+    data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, data)
+    masses = model.body_mass[1:]
+    total = float(masses.sum())
+    com = (masses[:, None] * data.xipos[1:]).sum(axis=0) / total
+    tensor = np.zeros((3, 3), dtype=float)
+    for body in range(1, model.nbody):
+        frame = data.ximat[body].reshape(3, 3)
+        offset = data.xipos[body] - com
+        tensor += frame @ np.diag(model.body_inertia[body]) @ frame.T
+        tensor += model.body_mass[body] * (
+            offset @ offset * np.eye(3, dtype=float) - np.outer(offset, offset)
+        )
+    return total, com, tensor
+
+
+def _body_tensor(
+    model: mujoco.MjModel, name: str
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Returns a body's mass, center of mass, and inertia tensor about its center of
+    mass (in world axes), at the reference pose."""
+    data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, data)
+    body = model.body(name).id
+    frame = data.ximat[body].reshape(3, 3)
+    return (
+        float(model.body_mass[body]),
+        data.xipos[body].copy(),
+        frame @ np.diag(model.body_inertia[body]) @ frame.T,
+    )
+
+
+class TestRobotDescriptionRotor(_TemporaryFolderTestCase):
+    """This class contains methods for testing the motor's split into a stator and a
+    spinning rotor."""
+
+    def load_quietly(self, **kwargs: Any) -> robot_description.RobotDescription:
+        """Loads a fixture robot, recording the mass report's warning."""
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            return self.load(**kwargs)
+
+    def test_rotor_turns_at_the_gear_ratio(self) -> None:
+        """Test that the rotor's hinge joins the drive's joints and turns at the gear
+        ratio times the gearbox crank."""
+        joints = self.load_quietly(with_rotor=True).drives[0].joints
+        self.assertEqual(joints.joint_names[-1], "flap_rotor_hinge")
+        for joint_angle_rad in np.linspace(-np.pi, np.pi, 13):
+            angles = joints.joint_angles(joint_angle_rad)
+            self.assertAlmostEqual(
+                angles[-1], fixtures.GEAR_RATIO * angles[0], places=9
+            )
+
+    def test_rotor_has_its_inertia_about_its_axis(self) -> None:
+        """Test that the rotor's inertia about its own hinge is the powertrain file's,
+        from MuJoCo's mass matrix (independent of how the rotor body was built)."""
+        model = self.load_quietly(with_rotor=True).model
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        M = np.zeros((model.nv, model.nv), dtype=float)
+        mujoco.mj_fullM(model, data, M)
+        dof = model.jnt_dofadr[model.joint("flap_rotor_hinge").id]
+        self.assertAlmostEqual(M[dof, dof], fixtures.ROTOR_INERTIA, places=15)
+
+    def test_split_keeps_the_robot_mass_properties(self) -> None:
+        """Test that the stator and the rotor together have the CAD motor's mass, center
+        of mass, and inertia, so the whole robot's are unchanged (the rotor counts
+        once)."""
+        without = _mass_properties(self.load_quietly().model)
+        shutil.rmtree(self.folder)
+        self.folder.mkdir()
+        with_rotor = _mass_properties(self.load_quietly(with_rotor=True).model)
+        self.assertAlmostEqual(with_rotor[0], without[0], places=15)
+        np.testing.assert_allclose(with_rotor[1], without[1], atol=1e-15)
+        np.testing.assert_allclose(with_rotor[2], without[2], atol=1e-15)
+
+    def test_rotor_sits_at_its_offset_from_the_motor(self) -> None:
+        """Test that the rotor's center of mass is the powertrain file's offset along
+        the motor's axis from the CAD motor's center of mass, positive toward the output
+        (the gearbox body, at +x here), so the file's -2 mm puts it at -x."""
+        motor_com = _body_tensor(self.load_quietly().model, "motor")[1]
+        shutil.rmtree(self.folder)
+        self.folder.mkdir()
+        model = self.load_quietly(with_rotor=True).model
+        rotor_com = _body_tensor(model, "flap_rotor")[1]
+        np.testing.assert_allclose(
+            rotor_com,
+            motor_com + fixtures.ROTOR_OFFSET * np.array([1.0, 0.0, 0.0]),
+            atol=1e-15,
+        )
+
+    def test_without_rotor_mass_the_motor_keeps_its_mass(self) -> None:
+        """Test that with no rotor mass in the powertrain file the stator keeps the
+        motor's whole mass, and the report says so."""
+        robot = self.load_quietly(with_rotor=True, rotor_mass=None)
+        self.assertAlmostEqual(
+            float(robot.model.body_mass[robot.model.body("motor").id]),
+            fixtures.MOTOR_MASS,
+            places=15,
+        )
+        self.assertTrue(any("no rotor_mass_kg" in line for line in robot.mass_report))
+
+    def test_rotor_heavier_than_the_motor_raises(self) -> None:
+        """Test that a rotor heavier than the CAD motor raises a ValueError."""
+        with self.assertRaises(ValueError):
+            self.load_quietly(with_rotor=True, rotor_mass=0.05)
+
+
+class TestRobotDescriptionWingMasses(_TemporaryFolderTestCase):
+    """This class contains methods for testing the wing parts' mass sources and the mass
+    report."""
+
+    def load_quietly(self, **kwargs: Any) -> robot_description.RobotDescription:
+        """Loads a fixture robot, recording the mass report's warning."""
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            return self.load(**kwargs)
+
+    def reload(self, **kwargs: Any) -> robot_description.RobotDescription:
+        """Loads a fixture robot in a fresh folder."""
+        shutil.rmtree(self.folder)
+        self.folder.mkdir()
+        return self.load_quietly(**kwargs)
+
+    def test_cad_keeps_the_cad_masses(self) -> None:
+        """Test that the "cad" source leaves each part's mass as the CAD's."""
+        model = self.load_quietly(
+            with_wings=True, leading_edge_source="cad", membrane_source="cad"
+        ).model
+        self.assertAlmostEqual(
+            _body_tensor(model, "wing_leading_edge")[0], fixtures.CAD_LEADING_EDGE_MASS
+        )
+        self.assertAlmostEqual(
+            _body_tensor(model, "wing_membrane")[0], fixtures.CAD_MEMBRANE_MASS
+        )
+
+    def test_cad_shape_scales_mass_and_inertia_and_keeps_the_shape(self) -> None:
+        """Test that the "cad_shape" source gives each part the file's mass, keeps its
+        center of mass, and scales its inertia tensor by the mass ratio."""
+        cad = self.load_quietly(
+            with_wings=True, leading_edge_source="cad", membrane_source="cad"
+        ).model
+        scaled = self.reload(with_wings=True).model
+        for body, cad_mass, file_mass in (
+            (
+                "wing_leading_edge",
+                fixtures.CAD_LEADING_EDGE_MASS,
+                fixtures.FILE_LEADING_EDGE_MASS,
+            ),
+            ("wing_membrane", fixtures.CAD_MEMBRANE_MASS, fixtures.FILE_MEMBRANE_MASS),
+        ):
+            mass_cad, com_cad, tensor_cad = _body_tensor(cad, body)
+            mass_scaled, com_scaled, tensor_scaled = _body_tensor(scaled, body)
+            self.assertAlmostEqual(mass_scaled, file_mass, places=15)
+            np.testing.assert_allclose(com_scaled, com_cad, atol=1e-15)
+            np.testing.assert_allclose(
+                tensor_scaled, tensor_cad * file_mass / cad_mass, atol=1e-15
+            )
+
+    def test_mass_report_is_a_warning_and_a_property(self) -> None:
+        """Test that the mass report is shown as a warning on load and kept as a
+        property, with a line for the rotor and each wing part."""
+        with self.assertWarns(UserWarning) as context:
+            robot = self.load(with_rotor=True, with_wings=True)
+        self.assertIn("masses", str(context.warning))
+        self.assertEqual(len(robot.mass_report), 3)
+        self.assertTrue(any("leading_edge" in line for line in robot.mass_report))
+        self.assertTrue(any("membrane" in line for line in robot.mass_report))
+
+    def test_bad_mass_source_raises(self) -> None:
+        """Test that a mass source other than "cad" or "cad_shape" raises a
+        ValueError."""
+        with self.assertRaises(ValueError):
+            self.load_quietly(with_wings=True, membrane_source="parameters")
+
+    def test_inertia_about_an_axis_matches_a_hand_computation(self) -> None:
+        """Test that the inertia about an axis line (the mass report's hinge inertias)
+        is the body's own inertia about the parallel line through its center of mass
+        plus the parallel axis term, for a body turned relative to world axes."""
+        # A 2 kg body 0.2 m along y, its principal axes turned 90 degrees about z (so
+        # its principal x axis is along world y), with principal moments 1, 2, and 3.
+        model = mujoco.MjModel.from_xml_string(
+            '<mujoco><worldbody><body pos="0 0.2 0" euler="0 0 90">'
+            '<inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>'
+            '<joint type="free"/></body></worldbody></mujoco>'
+        )
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        cases = [
+            # About world x (the body's principal y, moment 2) through the origin, so
+            # the moment plus the mass times 0.2 squared.
+            (np.zeros(3), np.array([1.0, 0.0, 0.0]), 2.0 + 2.0 * 0.04),
+            # The same line through a point further along it: unchanged.
+            (np.array([5.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0]), 2.0 + 2.0 * 0.04),
+            # About world y (the body's principal x, moment 1) through the origin: the
+            # center of mass is on the line, so no parallel axis term.
+            (np.zeros(3), np.array([0.0, 1.0, 0.0]), 1.0),
+            # About world z (moment 3) through the origin, so the moment plus the mass
+            # times 0.2 squared.
+            (np.zeros(3), np.array([0.0, 0.0, 1.0]), 3.0 + 2.0 * 0.04),
+        ]
+        for point, direction, expected in cases:
+            with self.subTest(point=point, direction=direction):
+                self.assertAlmostEqual(
+                    robot_description._inertia_about_axis(
+                        model, data, 1, point, direction
+                    ),
+                    expected,
+                    places=12,
+                )
+
+    def test_nan_file_mass_with_cad_keeps_the_cad_mass(self) -> None:
+        """Test that a "cad" part whose file mass is NaN loads with the CAD's mass and
+        inertia, and that the report gives the file's mass as not given."""
+        cad = self.load_quietly(
+            with_wings=True, leading_edge_source="cad", membrane_source="cad"
+        ).model
+        robot = self.reload(
+            with_wings=True,
+            membrane_source="cad",
+            wing_file_changes={"membrane": {"mass_kg": float("nan")}},
+        )
+        # The membrane keeps the CAD's mass, center of mass, and tensor.
+        mass_cad, com_cad, tensor_cad = _body_tensor(cad, "wing_membrane")
+        mass, com, tensor = _body_tensor(robot.model, "wing_membrane")
+        self.assertAlmostEqual(mass, mass_cad, places=15)
+        np.testing.assert_allclose(com, com_cad, atol=1e-15)
+        np.testing.assert_allclose(tensor, tensor_cad, atol=1e-15)
+        # The leading edge ("cad_shape") still takes the file's mass.
+        self.assertAlmostEqual(
+            _body_tensor(robot.model, "wing_leading_edge")[0],
+            fixtures.FILE_LEADING_EDGE_MASS,
+            places=15,
+        )
+        membrane_line = next(line for line in robot.mass_report if " membrane " in line)
+        self.assertIn("file no mass", membrane_line)
+
+    def test_nan_file_mass_with_cad_shape_raises(self) -> None:
+        """Test that a "cad_shape" part whose file mass is NaN raises a ValueError,
+        rather than quietly keeping the CAD's mass."""
+        with self.assertRaisesRegex(ValueError, "no mass to scale to"):
+            self.load_quietly(
+                with_wings=True,
+                wing_file_changes={"membrane": {"mass_kg": float("nan")}},
+            )
+
+    def test_nan_file_inertia_is_reported_as_not_given(self) -> None:
+        """Test that a NaN file flap inertia loads and is reported as no inertia."""
+        robot = self.load_quietly(
+            with_wings=True,
+            wing_file_changes={"leading_edge": {"flap_inertia_kg_m2": float("nan")}},
+        )
+        leading_edge_line = next(
+            line for line in robot.mass_report if " leading_edge " in line
+        )
+        self.assertIn("no inertia", leading_edge_line)
+
+    def test_bad_file_mass_or_inertia_raises(self) -> None:
+        """Test that a file mass or flap inertia that is neither a positive number nor
+        NaN raises a ValueError."""
+        for key in ("mass_kg", "flap_inertia_kg_m2"):
+            for value in (0.0, -1e-3, float("inf"), True):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        self.reload(
+                            with_wings=True,
+                            wing_file_changes={"membrane": {key: value}},
+                        )
+
+    def test_unknown_part_body_raises(self) -> None:
+        """Test that a wing part naming a body the export doesn't have raises a
+        ValueError."""
+        wings: list[dict[str, Any]] = [
+            {
+                "joint": "wing",
+                "parameters_path": "wing.json",
+                "root_body": "wing",
+                "leading_edge": {"body": "no_such_body", "mass_source": "cad"},
+                "membrane": {"body": "wing_membrane", "mass_source": "cad"},
+            }
+        ]
+        with self.assertRaises(ValueError):
+            self.load_quietly(drive_changes={"wings": wings})
+
+    def test_unknown_wing_joint_raises(self) -> None:
+        """Test that a wing block's joint other than the drive's "wing" or
+        "mirrored_wing" raises a ValueError."""
+        wings: list[dict[str, Any]] = [
+            {
+                "joint": "tail",
+                "parameters_path": "wing.json",
+                "root_body": "wing",
+                "leading_edge": {"body": "wing_leading_edge", "mass_source": "cad"},
+                "membrane": {"body": "wing_membrane", "mass_source": "cad"},
+            }
+        ]
+        with self.assertRaises(ValueError):
+            self.load_quietly(drive_changes={"wings": wings})
+
+
+class TestRobotDescriptionMarkers(_TemporaryFolderTestCase):
+    """This class contains methods for testing the wing root markers and CgP1."""
+
+    robot: robot_description.RobotDescription
+
+    def setUp(self) -> None:
+        """Make the temporary folder and load the fixture robot with everything."""
+        super().setUp()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            self.robot = self.load(with_rotor=True, with_wings=True)
+
+    def test_wing_root_bodies(self) -> None:
+        """Test that the wing's root body is the overlay's."""
+        self.assertEqual(self.robot.drives[0].wing_root_bodies, {"wing": "wing"})
+
+    def test_level_crank_angle_levels_the_wings(self) -> None:
+        """Test that the level gearbox crank joint angle gives a flap angle of zero."""
+        drive = self.robot.drives[0]
+        self.assertAlmostEqual(
+            drive.joints.flap_angle_rad(drive.level_gearbox_crank_joint_angle_rad),
+            0.0,
+            places=12,
+        )
+
+    def test_level_crank_angle_is_on_the_upstroke(self) -> None:
+        """Test that of the two gearbox crank joint angles that level the wings in a
+        turn, the one chosen is on the upstroke: the flap angle rises as the linkage
+        crank angle rises there (by a finite difference, independent of the Jacobian),
+        and it matches CrankLinkage's own upstroke inverse kinematics."""
+        drive = self.robot.drives[0]
+        joints = drive.joints
+        level_rad = drive.level_gearbox_crank_joint_angle_rad
+        linkage_rad = joints.linkage_crank_angle_rad(level_rad)
+
+        # The flap angle rises with the linkage crank angle (a central difference).
+        step_rad = 1e-6
+        rise = joints.linkage.wing_angle(
+            linkage_rad + step_rad
+        ) - joints.linkage.wing_angle(linkage_rad - step_rad)
+        self.assertGreater(float(rise), 0.0)
+
+        # The same linkage crank angle as CrankLinkage's upstroke solution at a flap
+        # angle of zero (both wrapped to one turn).
+        expected_rad = float(joints.linkage.crank_angles(0.0, upstroke=True))
+        difference_rad = np.angle(np.exp(1j * (linkage_rad - expected_rad)))
+        self.assertAlmostEqual(float(difference_rad), 0.0, places=9)
+
+        # Two level crossings per turn, so the choice isn't trivial.
+        samples_rad = np.linspace(-np.pi, np.pi, 3601)
+        flaps_rad = np.array([joints.flap_angle_rad(q) for q in samples_rad])
+        self.assertEqual(int(np.sum(flaps_rad[:-1] * flaps_rad[1:] < 0.0)), 2)
+
+    def test_level_crank_angle_needs_exactly_one_upstroke_crossing(self) -> None:
+        """Test that a drive whose wings are never level, or level more than once on the
+        upstroke, raises a ValueError, using stand in drives whose flap angle is a given
+        function of the joint angle (the linkage crank angle is the joint angle, and the
+        Jacobian is the function's derivative)."""
+
+        class _StandInLinkage:
+            def __init__(self, derivative: Any) -> None:
+                self.derivative = derivative
+
+            def wing_angle_jacobian(self, crank_angle: float) -> float:
+                return float(self.derivative(crank_angle))
+
+        class _StandInJoints:
+            def __init__(self, flap: Any, derivative: Any) -> None:
+                self.flap = flap
+                self.linkage = _StandInLinkage(derivative)
+
+            def flap_angle_rad(self, joint_angle: float) -> float:
+                return float(self.flap(joint_angle))
+
+            def linkage_crank_angle_rad(self, joint_angle: float) -> float:
+                return joint_angle
+
+        cases = [
+            # Never level.
+            (lambda q: np.sin(q) + 2.0, np.cos, "0 times"),
+            # Level twice going up and twice going down (two flaps per turn), shifted so
+            # no zero falls on the sampled turn's ends.
+            (
+                lambda q: np.sin(2.0 * q + 0.3),
+                lambda q: 2.0 * np.cos(2.0 * q + 0.3),
+                "2 times",
+            ),
+        ]
+        for flap, derivative, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    robot_description._level_joint_angle_rad(
+                        _StandInJoints(flap, derivative)  # type: ignore[arg-type]
+                    )
+
+    def test_cgP1_is_the_center_of_mass_with_the_wings_level(self) -> None:
+        """Test that CgP1 is the robot's center of mass with the wings level, computed
+        here from MuJoCo's own subtree center of mass."""
+        model = self.robot.model
+        drive = self.robot.drives[0]
+        data = mujoco.MjData(model)
+        data.qpos[drive.joints.qpos_indices] = drive.joints.joint_angles(
+            drive.level_gearbox_crank_joint_angle_rad
+        )
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
+        np.testing.assert_allclose(
+            self.robot.cgP1_world_worldOrigin, data.subtree_com[0], atol=1e-15
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

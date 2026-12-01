@@ -25,6 +25,11 @@
         "link_on_gearbox_crank": "Crank-Rod_1__Revolute-3",
         "wing": "Revolute-117",
         "mirrored_wing": "Revolute-56"
+      },
+      "rotor": {
+        "motor_body": "A2303-T-motor_1",
+        "gearbox_body": "20-1R_2stage_1",
+        "direction": 1
       }
     }
   ]
