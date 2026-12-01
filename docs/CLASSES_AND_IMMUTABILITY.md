@@ -22,6 +22,7 @@ This document describes the consistent pattern of immutability and lazy caching 
 - `Approximations`
 - `RobotDescription`, `RobotDrive`, and `RobotSensor`
 - `MuJoCoCrankLinkageJoints`
+- `RobotDynamics`
 
 The `Core*` classes live in `pterasoftware/_core.py` and own the shared slots and properties. The public classes extend their core parents, sometimes adding additional slots and sometimes inheriting everything with an empty `__slots__`. See each class section below for details on which attributes are defined at which level.
 
@@ -845,6 +846,7 @@ These read-only properties expose the named force components defined in [Axes, P
 | `RobotDrive` | `joints` | `MuJoCoCrankLinkageJoints` | |
 | `RobotDrive` | `wing_root_bodies` | `dict[str, str]` | Returns a copy |
 | `RobotDrive` | `level_gearbox_crank_joint_angle_rad` | `float` | |
+| `RobotDrive` | `rotor_joint` | `str \| None` | The rotor hinge's name, if the drive has a rotor block |
 | `RobotSensor` | `name`, `type`, `body` | `str` | |
 | `RobotSensor` | `sensorOrigin_part_partOrigin`, `angles_part_to_sensor_izyx`, `sensorOrigin_world_cgP1` | `np.ndarray` | Read-only, (3,) |
 | `RobotSensor` | `sample_rate_hz` | `float` | |
@@ -856,6 +858,12 @@ These read-only properties expose the named force components defined in [Axes, P
 ## `MuJoCoCrankLinkageJoints` Class (`_mujoco_crank_linkage_joints.py`)
 
 `MuJoCoCrankLinkageJoints` is a private class that poses every MuJoCo joint of a crank linkage from its gearbox crank's joint angle. `RobotDescription` builds one per drive. It is fully immutable: `linkage`, `joint_names` (`tuple[str, ...]`), `qpos_indices`, `dof_indices`, `signs` (read-only `np.ndarray`s), `handedness`, `reference_linkage_crank_angle_rad`, and `reference_flap_angle_rad` (`float`s) are set in `__init__` and exposed by read-only properties. Its other slots (the mirrored wing and rotor flags, the rotor direction, and the reference pose's flap plane points and link angle) are private with no property. It reads the model only in `__init__` and keeps no `MjData`.
+
+---
+
+## `RobotDynamics` Class (`_robot_dynamics.py`)
+
+`RobotDynamics` is a private class that steps a `RobotDescription`'s MuJoCo model with every crank linkage exact. `robot` (the `RobotDescription`), `model` (its own copy of the description's `MjModel`, so changing its gravity leaves the description's alone), and `data` (`mujoco.MjData`) are set in `__init__` and exposed by read-only properties; the `MjData` is mutated by every step, as `MuJoCoModel`'s is. Its state (the reduced velocity and acceleration, held in private slots) and its loads (the drive forces and body wrenches, set by `set_drive_forces` and `set_body_wrenches`) are mutable working state, like a solver's. `time`, `base_qpos`, `base_qvel`, and each drive's gearbox crank angles, rates, and accelerations are read-only properties with no backing slot, recomputed on every access as copies. `save_state` and `restore_state` save and put back its state (qpos, the reduced velocity, and the time), not its loads. `step`, `step_held`, and `step_locked` advance it (everything free, the base held, or the drives locked), and `held_drive_forces_for` (the inverse dynamics with the base held) reads it without changing it.
 
 ---
 

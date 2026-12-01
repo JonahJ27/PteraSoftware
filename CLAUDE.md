@@ -107,6 +107,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `_panel.py`: `Panel` class for discretized mesh elements
     - `_parameter_validation.py`: Input validation functions
     - `_private_access.py`: Registration pattern that grants cross-module access to private attributes, currently a `FreeFlightUnsteadyProblem`'s `MuJoCoModel` for the rendering layer
+    - `_robot_dynamics.py`: `RobotDynamics` class, which steps a `RobotDescription`'s MuJoCo model with every crank linkage exact: fourth order RK4 on the reduced state (the base's free joint and each drive's gearbox crank), with the drives' forces, body wrenches held in each body's axes, and a held mode for the prescribed phase
     - `_serialization.py`: Serialization and deserialization (save/load) to and from `.psz` files, which are zip archives of JSON members chunked by time step
     - `_springs_arrays.py`: The unsteady solvers' array path's torsional spring inputs: each aeroelastic Wing's Panel areas and strip widths from the time step's step geometry, the Panels' masses, and the strips' torsional and flapping axis inertias, which replace the reads of the current time step's Wings in the aeroelastic problems' spring solve
     - `_step_geometry.py`: The unsteady solvers' array path's per time step geometry: the per run `LayoutPlan` (global Panel order and edge flags), and each time step's `StepGeometry` (every per Panel quantity and the bound ring vortex corners) and what the solvers' collapse derives from it

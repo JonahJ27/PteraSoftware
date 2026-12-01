@@ -1350,6 +1350,7 @@ class RobotDrive:
         "_joints",
         "_wing_root_bodies",
         "_level_gearbox_crank_joint_angle_rad",
+        "_rotor_joint",
     )
 
     def __init__(
@@ -1362,6 +1363,7 @@ class RobotDrive:
         joints: _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints,
         wing_root_bodies: dict[str, str],
         level_gearbox_crank_joint_angle_rad: float,
+        rotor_joint: str | None,
     ) -> None:
         """The initialization method.
 
@@ -1377,6 +1379,8 @@ class RobotDrive:
             span, y aft).
         :param level_gearbox_crank_joint_angle_rad: The gearbox crank's joint angle at
             which the wings are level (flap angle zero) on the upstroke, in radians.
+        :param rotor_joint: The name of the drive's rotor hinge, or None if it has no
+            rotor block.
         :return: None
         """
         self._name = name
@@ -1389,6 +1393,7 @@ class RobotDrive:
         self._level_gearbox_crank_joint_angle_rad = float(
             level_gearbox_crank_joint_angle_rad
         )
+        self._rotor_joint = rotor_joint
 
     # --- Immutable: read only properties ---
     @property
@@ -1422,6 +1427,10 @@ class RobotDrive:
     @property
     def level_gearbox_crank_joint_angle_rad(self) -> float:
         return self._level_gearbox_crank_joint_angle_rad
+
+    @property
+    def rotor_joint(self) -> str | None:
+        return self._rotor_joint
 
 
 class RobotSensor:
@@ -1774,6 +1783,7 @@ class RobotDescription:
                     drive_joints,
                     wing_root_bodies,
                     _level_joint_angle_rad(drive_joints),
+                    rotor_joint,
                 )
             )
 

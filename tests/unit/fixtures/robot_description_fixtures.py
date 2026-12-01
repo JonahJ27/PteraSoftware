@@ -95,6 +95,7 @@ def write_robot_folder_fixture(
     with_wings: bool = False,
     leading_edge_source: str = "cad_shape",
     membrane_source: str = "cad_shape",
+    linkage_mass: float = 0.01,
     wing_file_changes: dict[str, dict[str, Any]] | None = None,
     sensors: list[dict[str, Any]] | None = None,
 ) -> Path:
@@ -118,6 +119,9 @@ def write_robot_folder_fixture(
     :param leading_edge_source: The leading edge's mass source. The default is
         "cad_shape".
     :param membrane_source: The membrane's mass source. The default is "cad_shape".
+    :param linkage_mass: The mass in kilograms of each of the gearbox crank, the link,
+        and the link's end body, with inertias scaled with it (a small value makes the
+        linkage nearly massless, as a FlapDrive models it). The default is 0.01.
     :param wing_file_changes: Entries of the wing parameter file's parts to replace, by
         part ("leading_edge" or "membrane"). The default is None.
     :param sensors: The sensors file's "sensors" list, or None for no sensors file. The
@@ -157,6 +161,12 @@ def write_robot_folder_fixture(
     model_tip = tip + shoulder_shift + link_noise * link_direction
 
     inertial = '<inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>'
+    # The linkage's bodies (the gearbox crank, the link, and its end body).
+    linkage_inertia = linkage_mass * 1e-4
+    linkage_inertial = (
+        f'<inertial pos="0 0 0" mass="{linkage_mass:.17g}" diaginertia="'
+        f'{linkage_inertia:.17g} {linkage_inertia:.17g} {linkage_inertia:.17g}"/>'
+    )
     shoulder_world = _to_model(model_shoulder)
     wing_crank_tip_world = _to_model(model_wing_crank_tip)
     tip_world = _to_model(model_tip)
@@ -167,7 +177,7 @@ def write_robot_folder_fixture(
         f"{inertial}"
         '<geom name="airframe_box" type="box" size="0.05 0.02 0.01" mass="0.2"/>'
         f'<body name="gearbox_crank" pos="{_vector(GEARBOX_AXIS)}">'
-        f"{inertial}"
+        f"{linkage_inertial}"
         '<joint name="gearbox_crank_hinge" type="hinge" axis="1 0 0"/>'
         "</body>"
         f'<body name="motor" pos="{_vector(GEARBOX_AXIS + np.array([-0.03, 0.0, 0.0]))}" '
@@ -190,10 +200,10 @@ def write_robot_folder_fixture(
         'fullinertia="1e-4 8e-5 1.6e-4 5e-6 1e-7 2e-7"/>'
         "</body>"
         f'<body name="link" pos="{_vector(wing_crank_tip_world - shoulder_world)}">'
-        f"{inertial}"
+        f"{linkage_inertial}"
         '<joint name="link_on_wing_crank_hinge" type="hinge" axis="-1 0 0"/>'
         f'<body name="link_end" pos="{_vector(tip_world - wing_crank_tip_world)}">'
-        f"{inertial}"
+        f"{linkage_inertial}"
         '<joint name="link_on_gearbox_crank_hinge" type="hinge" axis="1 0 0"/>'
         "</body></body></body>"
         f'<body name="mirrored_wing" pos="{_vector(mirrored_shoulder_world)}">'
