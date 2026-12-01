@@ -20,6 +20,8 @@ This document describes the consistent pattern of immutability and lazy caching 
 - `Panel`
 - `MuJoCoModel`
 - `Approximations`
+- `RobotDescription`, `RobotDrive`, and `RobotSensor`
+- `MuJoCoCrankLinkageJoints`
 
 The `Core*` classes live in `pterasoftware/_core.py` and own the shared slots and properties. The public classes extend their core parents, sometimes adding additional slots and sometimes inheriting everything with an empty `__slots__`. See each class section below for details on which attributes are defined at which level.
 
@@ -815,6 +817,45 @@ These read-only properties expose the named force components defined in [Axes, P
 #### Construction-only parameters
 
 `integrator` and `extra_xml` are constructor parameters, not attributes: both shape the generated model during initialization, are folded into `xml_str` (so their content survives indirectly through the stored XML), and are then discarded, so neither has a slot or an attribute-category entry above. `mujoco_assets`, by contrast, is retained in the `_mujoco_assets` slot after being passed to MuJoCo's `from_xml_string`: an asset-based model cannot be rebuilt from `xml_str` alone, so the slot is serialized alongside the XML string (with the asset bytes encoded as base64) and `_rebuild_engine` passes the restored dict back to MuJoCo, which keeps saved files self-contained and load off the filesystem. `MuJoCoModel` does not validate any of the three: it is private and validates nothing, so they arrive already validated from `FreeFlightUnsteadyProblem` (the only constructor), with deeper XML and asset-reference correctness left to MuJoCo, except that `FreeFlightUnsteadyProblem` calls the model's `uncovered_file_references` method after construction and raises if the XML references files that the assets dict does not cover. See Construction-Only Parameters under Design Principles.
+
+---
+
+
+## `RobotDescription`, `RobotDrive`, and `RobotSensor` Classes (`robot_description.py`)
+
+`RobotDescription` loads a robot's multibody MuJoCo model from its CAD export and overlay, and holds one `RobotDrive` per drive and one `RobotSensor` per sensor. All three are fully immutable: every attribute is set in `__init__` and exposed by a read-only property, with no setters, no lazy caching, and no serialization (they hold paths and a compiled model, and are rebuilt by loading the overlay again). NumPy arrays are made read-only, and dict properties return copies.
+
+### Attribute Classification
+
+#### Immutable (set in `__init__`, never modified)
+
+| Class | Attribute | Type | Notes |
+|-------|-----------|------|-------|
+| `RobotDescription` | `overlay_path`, `mjcf_path` | `Path` | The overlay and the CAD export |
+| `RobotDescription` | `base_body` | `str` | The body with the free joint |
+| `RobotDescription` | `model` | `mujoco.MjModel` | The compiled model. MuJoCo's `MjModel` is mutable, so callers changing it (for example `opt.gravity`) change it for every user of this description |
+| `RobotDescription` | `drives` | `tuple[RobotDrive, ...]` | One per overlay drive |
+| `RobotDescription` | `snaps`, `mass_report`, `sensor_report` | `tuple[str, ...]` | The load's warnings, kept |
+| `RobotDescription` | `cgP1_world_worldOrigin` | `np.ndarray` | Read-only, (3,) |
+| `RobotDescription` | `sensors_path` | `Path \| None` | The sensors file, if any |
+| `RobotDescription` | `sensors` | `tuple[RobotSensor, ...]` | One per sensors file entry |
+| `RobotDrive` | `name`, `side` | `str` | |
+| `RobotDrive` | `crank_linkage_path`, `powertrain_path` | `Path` | |
+| `RobotDrive` | `linkage` | `CrankLinkage` | Built from the two files |
+| `RobotDrive` | `joints` | `MuJoCoCrankLinkageJoints` | |
+| `RobotDrive` | `wing_root_bodies` | `dict[str, str]` | Returns a copy |
+| `RobotDrive` | `level_gearbox_crank_joint_angle_rad` | `float` | |
+| `RobotSensor` | `name`, `type`, `body` | `str` | |
+| `RobotSensor` | `sensorOrigin_part_partOrigin`, `angles_part_to_sensor_izyx`, `sensorOrigin_world_cgP1` | `np.ndarray` | Read-only, (3,) |
+| `RobotSensor` | `sample_rate_hz` | `float` | |
+| `RobotSensor` | `sensor_names` | `dict[str, str]` | Returns a copy |
+| `RobotSensor` | `_slices` | `dict[str, slice]` | Private slot with no property: where each reading is in `MjData.sensordata` |
+
+---
+
+## `MuJoCoCrankLinkageJoints` Class (`_mujoco_crank_linkage_joints.py`)
+
+`MuJoCoCrankLinkageJoints` is a private class that poses every MuJoCo joint of a crank linkage from its gearbox crank's joint angle. `RobotDescription` builds one per drive. It is fully immutable: `linkage`, `joint_names` (`tuple[str, ...]`), `qpos_indices`, `dof_indices`, `signs` (read-only `np.ndarray`s), `handedness`, `reference_linkage_crank_angle_rad`, and `reference_flap_angle_rad` (`float`s) are set in `__init__` and exposed by read-only properties. Its other slots (the mirrored wing and rotor flags, the rotor direction, and the reference pose's flap plane points and link angle) are private with no property. It reads the model only in `__init__` and keeps no `MjData`.
 
 ---
 

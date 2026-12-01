@@ -47,11 +47,14 @@ Requires Python 3.11, but active development is done in 3.14
         - `katz_plotkin_app_d/`: A recreation of Appendix D, which includes example Fortran programs, from the textbook "Low-Speed Aerodynamics" by Katz and Plotkin
         - `lambert_2015_2_3__2_4/`: A recreation of Sections 2.3 and 2.4 from Thomas Lambert's thesis "Modeling of aerodynamic forces in flapping flight with the unsteady vortex lattice method"
     - `website/`: Directory with the source files for generating the documentation website
+    - `AI_USE_POLICY.md`: The policy for AI use in commits, issues, pull requests, reviews, and security reports
     - `ANGLE_VECTORS_AND_TRANSFORMATIONS.md`: Conventions and definitions for angle vectors and transformations **READ BEFORE CONTRIBUTING ANY CODE, PARTICIPATING IN DISCUSSIONS REGARDING, OR PLANNING RELATED TO VECTOR-VALUED VARIABLES**
     - `ARRAY_LAYOUTS.md`: Layout conventions for the unsteady solvers' array path (`run(use_arrays=True)`): the per run plans, the per time step parameters, the global Panel order, and the edge flags. **READ BEFORE CONTRIBUTING CODE TO THE ARRAY PATH**
     - `AXES_POINTS_AND_FRAMES.md`: Conventions and definitions for axis systems, points, and reference points: **READ BEFORE CONTRIBUTING ANY CODE, PARTICIPATING IN DISCUSSIONS REGARDING, OR PLANNING RELATED TO VECTOR-VALUED VARIABLES**
     - `CLASSES_AND_IMMUTABILITY.md`: Description of class structure and attribute immutability
     - `CODE_STYLE.md`: Code style guidelines: **READ BEFORE CONTRIBUTING ANY CODE**
+    - `FLAP_DRIVE.md`: The flap drive feature: the actuator, transmission, and controller that flap a `Wing`, and how they couple to the aeroelastic UVLM at each time step
+    - `FLAP_DRIVE_TODO.md`: The flap drive feature's known issues, compromises, and planned reworks
     - `MUJOCO_CONVENTIONS.md`: Definitive interpretation of MuJoCo state variables and their mapping to Ptera Software's axes, points, frames, and transformations
     - `RUNNING_TESTS_AND_TYPE_CHECKS.md`: Instructions for running tests and type checks **READ BEFORE RUNNING TESTS OR TYPE CHECKS LOCALLY**
     - `STRONG_COUPLING.md`: Mathematical framework for the strongly coupled free-flight UVLM-MuJoCo solver: the fixed-point sub-iteration, Aitken relaxation, the weighting matrix, and the convergence tolerances
@@ -73,6 +76,7 @@ Requires Python 3.11, but active development is done in 3.14
         - `aeroelastic_wing_cross_section_movement.py`: `AeroelasticWingCrossSectionMovement` class
         - `aeroelastic_wing_movement.py`: `AeroelasticWingMovement` class
         - `airplane_movement.py`: `AirplaneMovement` class
+        - `flap_driven_aeroelastic_wing_movement.py`: `FlapDrivenAeroelasticWingMovement` class
         - `free_flight_movement.py`: `FreeFlightMovement` class
         - `free_flight_operating_point_movement.py`: `FreeFlightOperatingPointMovement` class
         - `movement.py`: `Movement` class
@@ -95,6 +99,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `_loads_arrays.py`: The unsteady solvers' array path's loads: the parts of both force methods that used to walk the Panels, each Airplane's and Wing's totals and coefficients (`StepLoads`), and the aeroelastic strip leading edge moments
     - `_logging.py`: Contains the function for setting up logging
     - `_mesh_arrays.py`: Array meshing for the unsteady solvers' array path: each Wing's per run `MeshPlan` and `mesh_wing_arrays`, which meshes a Wing from its `WingStepParameters` into a `WingMesh` (its Panel corners, span, and z axis) without building any objects
+    - `_mujoco_crank_linkage_joints.py`: `MuJoCoCrankLinkageJoints` class, which poses every MuJoCo joint of a robot model's crank linkage (the gearbox crank, the link, the wings, and the rotor) from its gearbox crank's joint angle, with their derivatives, so the linkage is exact rather than held by MuJoCo's soft constraints
     - `_mujoco_model.py`: Contains the `MuJoCoModel` class
     - `_oscillation.py`: Oscillation functions for movement classes
     - `_output_plotting.py`: Matplotlib figure drawing for the visualization functions
@@ -111,15 +116,27 @@ Requires Python 3.11, but active development is done in 3.14
     - `aeroelastic_unsteady_ring_vortex_lattice_method.py`: Aeroelastic UVLM solver subclass with first-order structural deformation
     - `approximations.py`: `Approximations` class, the opt in approximations (off by default) that make the free flight sub-iteration faster in exchange for small, measured changes to the results
     - `convergence.py`: Convergence analysis tools
+    - `crank_linkage.py`: `CrankLinkage` class, a motor, gearbox, and crank linkage powertrain that a `FlapDrive` can use as its transmission, with analytical derivatives
+    - `flap_drive.py`: `FlapDrive` class, the `Transmission` interface it drives Wings through, and the records and helpers it uses
+    - `flap_driven_aeroelastic_unsteady_problem.py`: `FlapDrivenAeroelasticUnsteadyProblem` class
+    - `free_flight_aeroelastic_unsteady_ring_vortex_lattice_method.py`: Free flight aeroelastic UVLM solver subclass
+    - `free_flight_flap_driven_aeroelastic_unsteady_problem.py`: `FreeFlightFlapDrivenAeroelasticUnsteadyProblem` class
     - `free_flight_unsteady_ring_vortex_lattice_method.py`: Free flight UVLM solver subclass with six-DOF MuJoCo coupling
+    - `motor_saturation.py`: `MotorSaturationController` class, which limits the torque a motor, its controller, and its gearbox can apply
     - `operating_point.py`: `OperatingPoint` class
     - `output.py`: Visualization and results processing
     - `problems.py`: `SteadyProblem` and `UnsteadyProblem` classes
+    - `robot_description.py`: `RobotDescription`, `RobotDrive`, and `RobotSensor` classes, which load a robot's multibody MuJoCo model from its CAD export and Ptera Software's overlay (the exact linkages, the rotors, the wing masses, CgP1, and the sensors)
     - `steady_horseshoe_vortex_lattice_method.py`: Steady horseshoe VLM solver
     - `steady_ring_vortex_lattice_method.py`: Steady ring VLM solver
     - `trim.py`: Trim analysis functionality
     - `unsteady_ring_vortex_lattice_method.py`: Unsteady ring UVLM solver
-- `robots/`: Directory with one folder per robot (`faav/`, `pterosaur/`), each holding its hardware parameters (the wing, powertrain, and crank linkage JSON files the flap driven examples load) and Ptera Software's overlay for its MuJoCo model. Each robot's `cad/` subfolder holds its CAD export (MJCF, URDF, and meshes) and is not included in version control
+- `robots/`: Directory with one folder per robot (`faav/`, `pterosaur/`), each holding its hardware parameters and its MuJoCo robot model's files. Each robot's `cad/` subfolder holds its CAD export (MJCF, URDF, and meshes) and is not included in version control
+    - `*_crank_linkage.json`, `*_powertrain.json`: The crank linkage's geometry and the powertrain's motor, controller, gearbox, and gains, which the flap driven examples and the robot model load
+    - `*_wing.json` (for example `faav_small_wing.json`): A full wing (outline, airfoil, meshing, masses, and torsional springs) for the flap driven examples without the robot model
+    - `*_wing_mujoco.json` (for example `faav_small_wing_mujoco.json`): A wing's part masses, flap inertias, membrane density, and torsional springs only, for the robot model, whose CAD defines the wing's shape
+    - `*_mujoco_overlay.json`: Ptera Software's overlay for the robot's MuJoCo model, which `RobotDescription` reads (format in `robot_description.py`'s module docstring)
+    - `*_sensors.json`: The robot's sensors and their placements (offsets from the parts they're mounted on), which the overlay points to
 - `scripts/`: Directory with maintenance and tooling scripts
     - `hero_generation/`: Scripts for creating and finalizing the README hero graphic
         - `create_solve_and_save_hero.py`: Creates, solves, and saves the hero simulation

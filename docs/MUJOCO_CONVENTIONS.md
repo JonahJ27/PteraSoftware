@@ -2,6 +2,8 @@
 
 This document gives the definitive interpretation of MuJoCo's state variables and compiled geometry constants, and how they map onto Ptera Software's conventions for axes, points, frames, angle vectors, and transformations. Every interpretation below was verified empirically through systematic testing during the development of free flight. The mapping is implemented by `MuJoCoModel` in `pterasoftware/_mujoco_model.py`, which is the one place the package interfaces with MuJoCo.
 
+The sections up to the robot model describe `MuJoCoModel`, today's free flight model. [The Robot Model](#the-robot-model-robotdescription) describes the multibody robot model that `RobotDescription` loads from a CAD export, which free flight doesn't use yet.
+
 Free flight support is single-airplane for now, so this document describes the state of the one free-jointed body in terms of the first `Airplane`'s body axes (BP1). We define MuJoCo's world coordinates to be identical to Ptera Software's Earth axes (E), so no transformation is needed between MuJoCo's world and our Earth axes.
 
 ## MuJoCo Freejoint State Variables
@@ -147,6 +149,75 @@ Verification: a tetrahedron authored with known vertices and posed with `pos="1 
 
 `geom_rgba` holds the geom's own display color and defaults to (0.5, 0.5, 0.5, 1.0). `geom_matid` is the index of the geom's material in `mat_rgba`, or -1 when no material is assigned. When a material is assigned, its rgba is the geom's display color.
 
+## The Robot Model (`RobotDescription`)
+
+`RobotDescription` (`pterasoftware/robot_description.py`) loads a robot's multibody MuJoCo model from its CAD export (an MJCF file) and Ptera Software's overlay (`robots/<robot>/<robot>_mujoco_overlay.json`). Its module docstring gives the overlay's format. Free flight doesn't use this model yet: coupling it to the solver is stage 3 of the robot model plan, and until then `MuJoCoModel` is the one place free flight touches MuJoCo.
+
+### The CAD Axes and the Reference Pose
+
+The CAD's design axes must be FRD: x forward, y right, z down, the same directions as Ptera Software's body axes (the overlay's `"cad_axes"` states it, and the loader accepts nothing else). The model's reference pose is the CAD pose: every joint's `qpos` is zero there, including the free joint, whose `qpos0` is the base body's CAD position and orientation. So at the reference pose MuJoCo's world axes are the CAD's axes, and the loader's world quantities (named with the informal axes ID world and point ID worldOrigin, for example `cgP1_world_worldOrigin`) are read there: in the CAD's FRD axes, relative to the CAD's origin. Nothing physical depends on where that origin is, but every such position does, so keep it fixed between exports.
+
+### Frames, Poses, and Markers: The Decisions
+
+Every frame and pose the robot model uses, what it is, and why it was chosen:
+
+- The reference pose: every joint's `qpos` zero, which is the pose the CAD was exported in (the FAAV's wings are 21.2 degrees up there). MuJoCo's joint angles are zero at the pose the MJCF is written in, so the loader keeps that pose rather than moving it, and computes each mechanism hinge's offset from it.
+- World axes at the reference pose (informal ID world, with worldOrigin its origin): MuJoCo's world axes with the robot in the reference pose, which are the CAD's FRD axes, relative to the CAD's origin. The loader's `..._world_worldOrigin` values are in them. FRD is required because it has the same directions as Ptera Software's body axes, so no rotation is needed between the CAD and the body axes. During a run, the world axes will be the planned z up world (below), not these.
+- The level pose: each drive's gearbox crank at its level angle (`RobotDrive.level_gearbox_crank_joint_angle_rad`), the joint angle at which its wings are level (flap angle zero) on the upstroke. The upstroke is where the flap angle increases as `CrankLinkage`'s crank angle increases, the direction its motor trajectories turn the crank, so the choice is the same as `CrankLinkage.crank_angles(0.0, upstroke=True)`. Ptera Software's `Wing`s are defined at flap angle zero, so this is the pose CgP1 and the reported places use. The wings are level twice per turn, with the crank and the link in different places, so one crossing is chosen by a rule that depends only on the linkage, not on the pose the CAD was exported in. The loader raises an error unless the wings are level exactly once on the upstroke per turn.
+- CgP1 (`cgP1_world_worldOrigin`): the robot's center of mass in the level pose, computed once on load and then a fixed point on the airframe. The moments and moment coefficients are taken about it, so it is kept near the center of mass; the real center of mass moves around it as the wings flap, and the multibody dynamics carry that.
+- Body frames: each CAD body's own frame, as the export writes it. MuJoCo stores a body's inertial (`ipos` and `fullinertia`) in its own frame, so the loader computes inertias in world axes at the reference pose and turns them into the body's frame (`R' T R` for a tensor and `R' r` for an offset, with `R` the body's `xmat`) before writing them. Values in a body's frame are named with that body's informal axes ID, for example `stator_tensor_motorBody`.
+- The stator: the CAD motor body, whose frame is unchanged; its new mass, center of mass, and tensor (the motor minus the rotor) are written in that frame.
+- The rotor body: attached to the motor body through a frame at the rotor's center of mass with the motor body's orientation, so its frame has the motor body's axes. Its inertial is written in principal form, `diaginertia` (half of `rotor_inertia_kg_m2`, half of it, and all of it), with a quaternion that turns the inertial's z axis onto the motor's axis, from MJCF text, because MjSpec drops an inertial's orientation on a new body. The motor's axis is parallel to the gearbox crank hinge's, pointed toward the gearbox body (the output side), which a positive rotor offset moves toward.
+- The wing root frame: each wing's root body's frame (the wing block's `"root_body"`): its origin is the leading edge root, its x axis is along the span, and its y axis is aft. Stage 3 checks each Ptera Software `Wing`'s leading edge root and flap axis against it.
+- Sensor frames: each sensor's site, at its offset from its part's origin (in the part's axes) and turned by its angles (the passive rotation from the part's axes to the sensor's axes, intrinsic zy'x"). A site's quaternion is the opposite direction of rotation, the passive rotation from the sensor's axes to the part's axes.
+- The flap and linkage axes: see the informal IDs below.
+
+### Informal Axes, Point, and Frame IDs
+
+A crank linkage's systems are MuJoCo internal or particular to the linkage, so, like the geom arrays above, they take informal lowercase IDs rather than IDs registered in [Axes, Points, and Frames](AXES_POINTS_AND_FRAMES.md). `pterasoftware/_mujoco_crank_linkage_joints.py` defines them in full:
+
+- Axes: world (MuJoCo's world axes, read at the reference pose); flap (the model's flap plane axes: two unit vectors perpendicular to the gearbox crank hinge's axis, the first the world y axis's projection onto the plane, and the second completing a right handed set with the hinge's axis); linkage (`CrankLinkage`'s flap plane axes, the y and z axes of the driven `Wing`'s geometry axes, after accounting for symmetry, on its reference side).
+- Points: worldOrigin; gearboxAxis (where the gearbox crank hinge's axis crosses the flap plane); shoulder (where the wing hinge's axis crosses it); gearboxCrankTip (the gearbox crank's tip, where the link's end bearing sits); wingCrankTip (the wing crank's tip, where the link's other hinge sits).
+- Frame: airframe (the airframe's frame; the gearbox axis and the shoulder are fixed in it).
+- `R_pas_flap_to_linkage`: the passive rotation, or reflection, that maps from flap axes to linkage axes.
+
+The map from flap axes to linkage axes comes from the drive's stated directions, never from a hidden flip: the overlay's `"side"` gives the linkage's outboard direction in body axes (left: (0, -1, 0); right: (0, 1, 0)), and its up direction is (0, 0, -1) for both. Whether the map is a rotation or a reflection is the drive's `handedness` (+1 or -1), since geometry alone can't tell a reflected linkage from one on its other assembly branch.
+
+### The Exact Linkage and the Mechanism Hinges
+
+The CAD export closes each linkage's loop with soft equality constraints, which stretch under load. The loader removes them (the overlay's `"removed_equalities"`) and keeps every mechanism body and hinge, and every mechanism hinge then follows the drive's one coordinate, the gearbox crank hinge's joint angle, exactly, through `MuJoCoCrankLinkageJoints`:
+
+- Each mechanism hinge's `qpos` is its MuJoCo joint angle, in radians, about its MJCF axis, zero at the reference pose. Its `qvel` is the joint angle's rate, in radians per second.
+- Each hinge's sign (`signs`, +1 or -1) says whether its MJCF axis points along or against the gearbox crank hinge's axis.
+- The gearbox crank's angle as `CrankLinkage` measures it is `reference_linkage_crank_angle_rad + handedness * signs[0] * q`, where `q` is the gearbox crank hinge's joint angle. The flap angle is `CrankLinkage`'s at that angle.
+- A joint's angle is its body's turn in the flap plane minus its parent body's turn, divided by its sign. `joint_angles` gives every mechanism hinge's angle from `q`, and `jacobian_and_hessian` their first and second derivatives with respect to `q`.
+- The CAD's linkage must match the crank linkage file: a dimension 1 micrometer or more off raises a `ValueError`, and a smaller one (the export's float precision) is snapped to the file's, with a warning.
+
+### The Rotor, the Wings, CgP1, and Gravity
+
+- A drive's `"rotor"` block splits the CAD's one piece motor into a stator (the CAD motor body, with the rotor's mass, center of mass shift, and inertia subtracted) and a rotor body on its own hinge, named `<drive>_rotor_hinge`, which turns at the gear ratio times the gearbox crank as one more prescribed mechanism hinge.
+- A drive's `"wings"` list sets each wing part's mass from the CAD or scales the CAD part to the wing file's mass. Each wing's root body's frame is the wing's: its origin is the leading edge root, x is along the span, and y is aft.
+- CgP1 (`cgP1_world_worldOrigin`) is the robot's center of mass with every drive's wings level (flap angle zero) on the upstroke.
+- The loader sets the model's gravity to zero. Gravity is a property of each run (an `OperatingPoint`'s `g_E`), so whoever runs the model sets `model.opt.gravity`.
+
+### Sensors
+
+The sensors file (the overlay's `"sensors_path"`) places each sensor on a CAD body (a part) with an offset (the position of the sensor's origin relative to the part's origin, in the part's axes) and angles (describing the orientation of the sensor's axes relative to the part's axes using an intrinsic zy'x" sequence). Each sensor is a MuJoCo site named after it, whose `site_xmat` columns are the sensor's axes in world axes, with MuJoCo sensors named `<sensor>_<reading>`:
+
+| Type | Reading | Meaning |
+|------|---------|---------|
+| `imu` | `gyro` | The sensor's angular velocity (in sensor axes, observed from the world frame), in radians per second |
+| `imu` | `accelerometer` | The sensor's acceleration minus the model's gravity, the specific force (in sensor axes), in meters per second squared. Held still, it reads the opposite of gravity |
+| `imu` | `framequat` | The sensor axes' orientation relative to world axes, a scalar first quaternion whose matrix is the sensor's `site_xmat` |
+| `gps` | `framepos` | The sensor's position (in world axes, relative to the world origin), in meters |
+| `gps` | `framelinvel` | The sensor's velocity (in world axes, observed from the world frame), in meters per second |
+
+`RobotSensor.readings(data)` returns them from a `MjData` whose sensors MuJoCo has computed.
+
+### Planned: A Z Up World
+
+Stage 3 makes MuJoCo's world axes their own stated axis system, x north, y west, z up (the Earth axes turned 180 degrees about north, so `R_pas_E_to_world` is diag(1, -1, -1)), in place of today's "world axes are Earth axes", so MuJoCo's viewer, floor, and default gravity see z up. Every world axes quantity above and in `MuJoCoModel` (the free joint's position, linear velocity, and orientation, `xmat`, `xfrc_applied`, gravity, the GPS readings, the IMU's `framequat`, and the render poses) will then pass through that map, while body and sensor axes quantities (the free joint's angular velocity, the gyro, the accelerometer, and the joint angles) won't. This document will state the map when it lands.
+
 ## Common Pitfalls
 
 1. Angular velocity axes: the most common mistake is assuming `qvel[3:6]` is in Earth axes. It is in the body axes.
@@ -154,3 +225,4 @@ Verification: a tetrahedron authored with known vertices and posed with `pos="1 
 3. Torque axes versus angular velocity axes: even though the applied torque (`xfrc_applied[3:6]`) is in Earth axes, the resulting angular velocity (`qvel[3:6]`) is reported in body axes.
 4. Quaternion ordering: MuJoCo uses scalar-first quaternions, [w, x, y, z]. Libraries that use scalar-last quaternions, [x, y, z, w], will silently misinterpret the orientation.
 5. Angular velocity units: `qvel[3:6]` is in radians per second, while Ptera Software uses degrees per second for angular quantities.
+6. Robot model world quantities: `RobotDescription`'s world positions (CgP1 and the sensors' places) are in the CAD's FRD axes at the reference pose, not in Earth axes at a run's state.
