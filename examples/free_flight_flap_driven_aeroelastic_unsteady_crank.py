@@ -638,8 +638,12 @@ example_approximations = ps.approximations.Approximations(
 example_problem = ps.free_flight_flap_driven_aeroelastic_unsteady_problem.FreeFlightFlapDrivenAeroelasticUnsteadyProblem(
     movement=example_movement,
     wing_density=WING_DENSITY,
-    spring_constant_rad=1000.0,
-    damping_constant_rad=1000.0,
+    spring_constant_rad=wing_parameters["torsional_springs"][
+        "spring_constant_N_m_per_rad"
+    ],
+    damping_constant_rad=wing_parameters["torsional_springs"][
+        "damping_constant_N_m_s_per_rad"
+    ],
     mass=ROBOT_MASS,
     I_BP1_CgP1=I_BP1_CgP1,
     flap_drives=example_flap_drives,

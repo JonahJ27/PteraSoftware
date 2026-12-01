@@ -19,6 +19,11 @@
     "mass_kg": 0.02123,
     "flap_inertia_kg_m2": 0.001638
   },
+  "torsional_springs": {
+    "description": "The torsional springs that twist the wing's strips (the aeroelastic spring mass damper model): the spring constant (N*m/rad) and the damping constant (N*m*s/rad) that the flap driven problems take as spring_constant_rad and damping_constant_rad. Placeholders until the springs are calibrated.",
+    "spring_constant_N_m_per_rad": 1000.0,
+    "damping_constant_N_m_s_per_rad": 1000.0
+  },
   "meshing": {
     "description": "How the outline becomes Ptera Software WingCrossSections. Leading edge points within merge_tolerance_mm of a trailing edge point share its station. The root chord replaces any zero chord (here only the tip's, as the root chord is half the wing's length). root_offset_y_m is each root's (and shoulder's) distance from the plane of symmetry, half of the FAAV's 25.30 mm center to center root spacing. Each wing flaps about its own root.",
     "merge_tolerance_mm": 1.5,
