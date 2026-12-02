@@ -5,11 +5,11 @@
   "cad_axes": "FRD",
   "base_body": "Carbon-Frame-Bottom_1",
   "datum": {
-    "description": "The robot's datum: the Body Frame Origin part's frame (x forward, y right, z down), which the loader makes the world origin and axes at the reference pose. mesh_extents_m are the part's mesh's farthest reaches along the datum's +x, +y, and +z axes, which a turned, flipped, or moved frame in a future export would change.",
+    "description": "The robot's datum: the Body Frame Origin part's frame (x forward, y right, z down), which the loader makes the world origin and axes at the reference pose. mesh_extents_m are the part's mesh's lowest and highest coordinates along the datum's x, y, and z axes (the part reaches farther along -y, to the left, for a screw), which a turned, flipped, or moved frame in a future export would change.",
     "body": "Body-Frame-Origin_1",
     "offset_m": [0.0, 0.0, 0.0],
     "angles_izyx_deg": [0.0, 0.0, 0.0],
-    "mesh_extents_m": [0.045847, 0.013111, 0.0025]
+    "mesh_extents_m": [[-0.013205, 0.013247], [-0.01565, 0.013247], [0.0, 0.002]]
   },
   "removed_equalities": ["loop_crank_rod"],
   "welded_joints": [
@@ -44,6 +44,7 @@
           "joint": "wing",
           "parameters_path": "faav_small_wing_mujoco.json",
           "root_body": "Wing-Roots-Rod-Sleeve_2",
+          "root_angles_izyx_deg": [0.0, 90.0, -90.0],
           "leading_edge": {"body": "Wing-Roots-Rod-Sleeve_2", "mass_source": "cad_shape"},
           "membrane": {"body": "W3-Radial-Large-Left_1", "mass_source": "cad_shape"}
         },
@@ -51,6 +52,7 @@
           "joint": "mirrored_wing",
           "parameters_path": "faav_small_wing_mujoco.json",
           "root_body": "Wing-Roots-Rod-Sleeve_1",
+          "root_angles_izyx_deg": [0.0, 90.0, -90.0],
           "leading_edge": {"body": "Wing-Roots-Rod-Sleeve_1", "mass_source": "cad_shape"},
           "membrane": {"body": "W3-Radial-Large-Right_1", "mass_source": "cad_shape"}
         }

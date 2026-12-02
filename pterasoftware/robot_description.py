@@ -51,16 +51,30 @@ the rotor turns the same way as the gearbox crank in the flap plane, or -1 if no
 A drive's optional "wings" list gives each wing's masses, one entry per wing it flaps.
 "joint" is "wing" or "mirrored_wing", which wing it is. "parameters_path" is the wing's
 mass and springs file (for example faav_small_wing_mujoco.json), with each part's mass
-and flap inertia. "root_body" is the CAD body whose frame is the wing's: its origin is
-the leading edge root, its x axis along the span, and its y axis aft. "leading_edge" and
-"membrane" each name the part's CAD "body" and its "mass_source": "cad" keeps the CAD's
-mass and inertia, and "cad_shape" keeps the CAD's shape and center of mass with the
-parameter file's mass (the inertia scaled with it). A "mass_kg" or "flap_inertia_kg_m2"
-of NaN in the parameter file (JSON's NaN token, which Python's json module reads) means
-the file gives none. That is allowed with "cad", which doesn't use the file's mass, and
-is reported as not given, but a NaN "mass_kg" with "cad_shape" raises a ValueError,
-since there is no mass to scale to. Every load warns with a report of each part's CAD
-and parameter file masses and inertias about the hinge, and the motor's split.
+and flap inertia. "root_body" is the CAD body that carries the wing's root frame (and
+its aerodynamic loads). The root frame's origin is the wing's leading edge root, its x
+axis points aft, and its y axis points along the span, outboard (the Ptera Software
+Wing's wing axes' x and y axes), which the loader checks with the wings level. It is the
+MuJoCo site ptera_<drive>_<joint>_root. Its origin is the root body's origin moved by
+the optional "root_offset_m" (the position of the root frame's origin relative to the
+root body's origin, in the root body's axes, zeros by default). Its axes are given by
+the optional "root_angles_izyx_deg" (the angles describing the orientation of the root
+frame's axes relative to the root body's axes, intrinsic zy'x"), best stated from a CAD
+part whose frame is exact (the FAAV's sleeves). They are cross checked against the axes
+derived from the wing's parts: y along the leading edge part's length (its least inertia
+axis) and x perpendicular to it in the membrane's plane (the membrane's greatest inertia
+axis is the plane's normal). A difference over 1 deg warns, since the derived axes are
+biased by the parts' fittings (0.24 deg on the FAAV). Without the angles, the derived
+axes are used, and each must then be clearly separated from the part's other principal
+axes. "leading_edge" and "membrane" each name the part's CAD "body" and its
+"mass_source": "cad" keeps the CAD's mass and inertia, and "cad_shape" keeps the CAD's
+shape and center of mass with the parameter file's mass (the inertia scaled with it). A
+"mass_kg" or "flap_inertia_kg_m2" of NaN in the parameter file (JSON's NaN token, which
+Python's json module reads) means the file gives none. That is allowed with "cad", which
+doesn't use the file's mass, and is reported as not given, but a NaN "mass_kg" with
+"cad_shape" raises a ValueError, since there is no mass to scale to. Every load warns
+with a report of each part's CAD and parameter file masses and inertias about the hinge,
+and the motor's split.
 
 The overlay's optional "sensors_path" entry is the robot's sensors file (for example
 faav_sensors.json), which places its sensors. Its "sensors" list has one entry per
@@ -127,11 +141,12 @@ axes the "cad_axes" entry describes. Without the block, the robot stays where th
 puts it.
 
 The datum block's optional "mesh_extents_m" checks that the datum's body is the part it
-should be, placed as it should be: a list of the farthest reach of the body's mesh
-vertices along the datum's +x, +y, and +z axes, in meters. For a datum part shaped as
-three arms of different lengths along its axes, a turned, flipped, swapped, or offset
-frame changes these reaches. A reach more than "mesh_tolerance_m" (default 0.5 mm) from
-the given one raises a ValueError, as does a datum body with no mesh.
+should be, placed as it should be: the lowest and highest coordinates of the body's mesh
+vertices along each of the datum's axes, in meters, as [[x_min, x_max], [y_min, y_max],
+[z_min, z_max]]. For a datum part that reaches different distances along its axes' six
+directions, a turned, flipped, swapped, or offset frame changes these extents. An extent
+more than "mesh_tolerance_m" (default 0.5 mm) from the given one raises a ValueError, as
+does a datum body with no mesh.
 
 Vector-valued names here follow docs/AXES_POINTS_AND_FRAMES.md, with the informal
 lowercase IDs that _mujoco_crank_linkage_joints.py defines: world (MuJoCo's world axes,
@@ -201,6 +216,17 @@ _SENSOR_NOISE_KEYS = {
         "velocity_noise_std_m_s": 3,
     },
 }
+
+# The least ratio between neighboring principal moments of inertia for a wing part's
+# least or greatest inertia axis to be used for the wing root frame (the FAAV's leading
+# edge has 6.3e3, and its membrane 1.24).
+_PRINCIPAL_SEPARATION = 1.1
+
+# The largest angle, in degrees, between a wing's given root frame axes and those
+# derived from its parts before the load warns. The derived axes are biased by the
+# parts' fittings (0.24 deg on the FAAV), so this only catches given angles that are
+# wrong.
+_ROOT_CROSS_CHECK_TOLERANCE_DEG = 1.0
 
 # The name of the MuJoCo site the loader adds at the robot's datum.
 _DATUM_SITE = "ptera_datum"
@@ -712,6 +738,15 @@ def _millimeters(vector_m: np.ndarray) -> str:
     return "(" + ", ".join(f"{1000.0 * value:.2f}" for value in vector_m) + ")"
 
 
+def _direction(vector: np.ndarray) -> str:
+    """Returns a unit direction as a parenthesized list to four decimals.
+
+    :param vector: A (3,) ndarray of floats.
+    :return: The text, for example "(-1.0000, 0.0041, 0.0011)".
+    """
+    return "(" + ", ".join(f"{value:.4f}" for value in vector) + ")"
+
+
 def _world_tensor(
     model: mujoco.MjModel, data: mujoco.MjData, body_id: int
 ) -> np.ndarray:
@@ -1098,16 +1133,15 @@ def _set_wing_masses(
     :param hinge_joint: The wing's hinge, about which the inertias are reported.
     :param folder: The overlay's folder, for the wing parameter file's path.
     :param entry_where: Where the wing came from, for error messages.
-    :return: A tuple of the wing's leading edge root body's name (whose frame is the
-        wing's: origin at the leading edge root, x along the span, y aft) and the
-        report's lines.
+    :return: A tuple of the wing's root body's name (the body its root frame is on) and
+        the report's lines.
     """
     # Read the wing parameter file, whose path is relative to the overlay's folder.
     parameters_path = folder / _require(wing_entry, "parameters_path", str, entry_where)
     parameters = _read_json(parameters_path, "wing parameter file")
 
-    # The wing's root body, whose frame the geometry check will compare against the
-    # Ptera Software Wing's. It must exist in the CAD.
+    # The wing's root body, which carries its root frame (see _add_wing_root_site). It
+    # must exist in the CAD.
     root_body = str(_require(wing_entry, "root_body", str, entry_where))
     if spec.body(root_body) is None:
         raise ValueError(f'The CAD export has no body named "{root_body}".')
@@ -1325,6 +1359,274 @@ def _site_quat_wxyz(angles_part_to_site_izyx: np.ndarray) -> np.ndarray:
     return quat_wxyz
 
 
+def _wing_root_site_name(drive_name: str, joint_key: str) -> str:
+    """Returns the name of the MuJoCo site the loader adds at a wing's root frame.
+
+    :param drive_name: The drive's name.
+    :param joint_key: "wing" or "mirrored_wing", which of the drive's wings.
+    :return: The site's name.
+    """
+    return f"ptera_{drive_name}_{joint_key}_root"
+
+
+def _principal_axis(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    body_name: str,
+    which: str,
+    where: str,
+) -> np.ndarray:
+    """Returns a body's principal axis of least or greatest inertia, in world axes,
+    checked to be well defined.
+
+    It exists because the wing root frame is derived from the wing parts' shapes: a
+    long, thin part's least inertia axis is its length, and a flat part's greatest
+    inertia axis is its normal. Each is only well defined if its principal inertia is
+    separated from the next one (a round rod's two other axes, for example, can point
+    anywhere), so a ratio under _PRINCIPAL_SEPARATION raises a ValueError rather than
+    giving a frame turned by round off.
+
+    :param model: The compiled model.
+    :param data: Its data, with forward kinematics run.
+    :param body_name: The body.
+    :param which: "least" or "greatest".
+    :param where: Which part, for the error message.
+    :return: A (3,) ndarray of floats representing the axis's unit direction (in world
+        axes), with an arbitrary sign.
+    """
+    # The body's tensor about its center of mass in world axes, and its principal
+    # moments (ascending) and axes (the eigenvectors, as columns).
+    body_id = model.body(body_name).id
+    moments, axes = np.linalg.eigh(_world_tensor(model, data, body_id))
+    if which == "least":
+        ratio = moments[1] / moments[0] if moments[0] > 0.0 else np.inf
+        axis = axes[:, 0]
+    else:
+        ratio = moments[2] / moments[1] if moments[1] > 0.0 else np.inf
+        axis = axes[:, 2]
+    if ratio < _PRINCIPAL_SEPARATION:
+        raise ValueError(
+            f"{where} has no clear {which} inertia axis (its principal moments are "
+            f"{', '.join(f'{moment:.4e}' for moment in moments)} kg*m^2), so the "
+            f"wing root frame can't be derived "
+            f'from it. Give the wing block\'s "root_angles_izyx_deg".'
+        )
+    return np.asarray(axis, dtype=float)
+
+
+def _axis_angle_deg(u: np.ndarray, v: np.ndarray) -> float:
+    """Returns the angle between two vectors, in degrees, accurate near zero (from the
+    cross product's length and the dot product, rather than the arc cosine)."""
+    return float(np.rad2deg(np.arctan2(np.linalg.norm(np.cross(u, v)), np.dot(u, v))))
+
+
+def _derived_root_axes_world(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    wing_entry: dict[str, Any],
+    outboard_world: np.ndarray,
+    where: str,
+) -> np.ndarray:
+    """Returns a wing's root frame's axes derived from its parts' inertias, in world
+    axes at the reference pose.
+
+    It exists so that a wing block without "root_angles_izyx_deg" still gets a root
+    frame, and one with them gets a cross check of them: y is the leading edge part's
+    length (its least inertia axis), pointed outboard; the membrane's normal (its
+    greatest inertia axis) fixes the wing's plane; x is y crossed with that normal,
+    pointed aft; and z is x crossed with y. A part's inertia axes are biased by its
+    fittings (the FAAV's sleeves' rod tubes turn them 0.24 deg from the spar), so a root
+    frame stated from a CAD part's exact frame is better where one exists.
+
+    :param model: The compiled model, at the reference pose.
+    :param data: Its data, with forward kinematics run.
+    :param wing_entry: The overlay drive's wing block, whose parts' bodies have been
+        checked.
+    :param outboard_world: A (3,) ndarray of floats representing the wing's outboard
+        direction (in world axes, at the reference pose).
+    :param where: Where the wing block came from, for error messages.
+    :return: A (3, 3) ndarray of floats whose rows are the root frame's x, y, and z
+        axes' unit directions (in world axes).
+    """
+    leading_edge_body = str(wing_entry["leading_edge"]["body"])
+    membrane_body = str(wing_entry["membrane"]["body"])
+
+    # y: the leading edge's length, pointed outboard.
+    yAxisRoot_world = _principal_axis(
+        model, data, leading_edge_body, "least", f"{where}'s leading edge"
+    )
+    if yAxisRoot_world @ outboard_world < 0.0:
+        yAxisRoot_world = -yAxisRoot_world
+
+    # The membrane's normal, which fixes the wing's plane (its sign is set by x below).
+    normal_world = _principal_axis(
+        model, data, membrane_body, "greatest", f"{where}'s membrane"
+    )
+
+    # x: in the wing's plane, perpendicular to the span, pointed aft (the world's -x at
+    # the reference pose). The normal isn't exactly perpendicular to the span (the parts
+    # are separate shapes), so the cross product is normalized.
+    xAxisRoot_world = np.cross(yAxisRoot_world, normal_world)
+    xAxisRoot_world /= np.linalg.norm(xAxisRoot_world)
+    if xAxisRoot_world[0] > 0.0:
+        xAxisRoot_world = -xAxisRoot_world
+
+    # z: completes the right handed set (and makes the axes exactly orthonormal).
+    zAxisRoot_world = np.cross(xAxisRoot_world, yAxisRoot_world)
+    return np.vstack([xAxisRoot_world, yAxisRoot_world, zAxisRoot_world])
+
+
+def _add_wing_root_site(
+    spec: mujoco.MjSpec,
+    wing_entry: dict[str, Any],
+    drive_name: str,
+    joint_key: str,
+    root_body: str,
+    outboard_world: np.ndarray,
+    where: str,
+) -> tuple[str, str]:
+    """Adds a wing's root frame to a model specification, as a site on its root body.
+
+    It exists because a CAD part's own frame is wherever the CAD tool put it, so it
+    rarely has the axes the geometry check compares (the FAAV's leading edge sleeves
+    have their x axes along the span, but their z axes forward). The root frame's origin
+    is the wing's leading edge root, its x axis points aft, and its y axis points along
+    the span, outboard, so its x and y axes are the Ptera Software Wing's wing axes' x
+    and y axes. Its z axis completes a right handed set, so it points up on a right wing
+    and down on a left wing (whose Wing is mirror only, with left handed wing axes).
+
+    The origin is the root body's origin moved by the wing block's optional
+    "root_offset_m" (the position of the root frame's origin relative to the root body's
+    origin, in the root body's axes, zeros by default). The axes are the wing block's
+    "root_angles_izyx_deg" (the angles describing the orientation of the root frame's
+    axes relative to the root body's axes, intrinsic zy'x"), cross checked against the
+    axes derived from the wing's parts (_derived_root_axes_world) when the parts have
+    clear axes: a difference over _ROOT_CROSS_CHECK_TOLERANCE_DEG warns. Without the
+    angles, the derived axes are used. Both parts are on the wing, so the frame is fixed
+    in the root body, and it is found at the reference pose, where the world axes are
+    FRD.
+
+    :param spec: The MjSpec, changed in place.
+    :param wing_entry: The overlay drive's wing block, whose parts' bodies have been
+        checked.
+    :param drive_name: The drive's name.
+    :param joint_key: "wing" or "mirrored_wing", which of the drive's wings.
+    :param root_body: The wing's root body.
+    :param outboard_world: A (3,) ndarray of floats representing the wing's outboard
+        direction (in world axes, at the reference pose).
+    :param where: Where the wing block came from, for error messages.
+    :return: A tuple of the site's name and where its axes came from ("given", with the
+        cross check's result, or "from the parts"), for the report.
+    """
+    # The root frame's origin on its root body (m), zeros if the wing block doesn't give
+    # it.
+    rootOrigin_body_bodyOrigin = np.zeros(3, dtype=float)
+    if "root_offset_m" in wing_entry:
+        rootOrigin_body_bodyOrigin = _three_numbers(wing_entry, "root_offset_m", where)
+
+    # The model at the reference pose (compiled as it is so far, with the world axes
+    # FRD), and the passive rotation from the root body's axes to world axes there.
+    pose = _ReferencePose(spec)
+    model, data = pose.model, pose.data
+    R_pas_body_to_world = data.xmat[model.body(root_body).id].reshape(3, 3)
+
+    if "root_angles_izyx_deg" in wing_entry:
+        # The axes as given.
+        angles_body_to_root_izyx = _three_numbers(
+            wing_entry, "root_angles_izyx_deg", where
+        )
+        R_pas_body_to_root = _transformations.generate_rot_T(
+            angles_body_to_root_izyx, passive=True, intrinsic=True, order="zyx"
+        )[:3, :3]
+
+        # The cross check: the axes derived from the parts, if they have clear axes,
+        # must be near the given ones. The given axes' rows (the root frame's axes in
+        # the root body's axes) turned into world axes (each row turned by R^T).
+        try:
+            derived_axes_world = _derived_root_axes_world(
+                model, data, wing_entry, outboard_world, where
+            )
+        except ValueError:
+            source = "given (the parts have no clear axes to cross check them)"
+        else:
+            given_axes_world = R_pas_body_to_root @ R_pas_body_to_world.T
+            angle_deg = max(
+                _axis_angle_deg(given, derived)
+                for given, derived in zip(given_axes_world, derived_axes_world)
+            )
+            source = f"given (the parts' axes are {angle_deg:.2f} deg from them)"
+            if angle_deg > _ROOT_CROSS_CHECK_TOLERANCE_DEG:
+                warnings.warn(
+                    f'{where}\'s "root_angles_izyx_deg" give root frame axes '
+                    f"{angle_deg:.2f} deg from the axes derived from its parts (more "
+                    f"than {_ROOT_CROSS_CHECK_TOLERANCE_DEG:.1f} deg). Check the angles: "
+                    f"x must point aft and y outboard along the leading edge.",
+                    stacklevel=2,
+                )
+    else:
+        # The axes from the parts. The passive rotation from the root body's axes to the
+        # root frame's has the root frame's axes, in the root body's axes, as its rows
+        # (each world row turned by R).
+        R_pas_body_to_root = (
+            _derived_root_axes_world(model, data, wing_entry, outboard_world, where)
+            @ R_pas_body_to_world
+        )
+        angles_body_to_root_izyx = _transformations.R_to_angles_izyx(R_pas_body_to_root)
+        source = "from the parts"
+
+    # The site, on the root body, so it moves with the wing.
+    site_name = _wing_root_site_name(drive_name, joint_key)
+    spec.body(root_body).add_site(
+        name=site_name,
+        pos=rootOrigin_body_bodyOrigin,
+        quat=_site_quat_wxyz(angles_body_to_root_izyx),
+    )
+    return site_name, source
+
+
+def _check_wing_root_site(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    site_name: str,
+    outboard_world: np.ndarray,
+    where: str,
+) -> None:
+    """Checks that a wing's root frame points aft and outboard in the level pose.
+
+    It exists because a root frame placed with the wrong angles (for example a CAD
+    part's frame used as is) would turn every load and every geometry check through the
+    wrong axes, and a 90 deg error is easy to make and hard to see. The check is loose
+    (each axis within 45 deg of its direction), so a swept or dihedral wing passes, and
+    only a wrongly turned frame fails.
+
+    :param model: The compiled model.
+    :param data: The model's data, posed with every drive's wings level.
+    :param site_name: The root frame's site.
+    :param outboard_world: A (3,) ndarray of floats representing the wing's outboard
+        direction (in world axes, at the reference pose).
+    :param where: Which wing, for the error message.
+    :return: None
+    """
+    # The site's axes in world axes are its xmat's columns. Aft is the world's -x, since
+    # the world axes at the reference pose are FRD.
+    R_pas_root_to_world = data.site_xmat[model.site(site_name).id].reshape(3, 3)
+    aft_world = np.array([-1.0, 0.0, 0.0], dtype=float)
+    cos_limit = np.cos(np.deg2rad(45.0))
+    if (
+        float(R_pas_root_to_world[:, 0] @ aft_world) < cos_limit
+        or float(R_pas_root_to_world[:, 1] @ outboard_world) < cos_limit
+    ):
+        raise ValueError(
+            f"{where}'s root frame must have its x axis aft and its y axis outboard "
+            f"along the span, but with the wings level its x axis is "
+            f"{_direction(R_pas_root_to_world[:, 0])} and its y axis is "
+            f"{_direction(R_pas_root_to_world[:, 1])} (in world axes, FRD). Check the "
+            f"wing block's \"root_angles_izyx_deg\" (the root frame's axes relative to "
+            f"the root body's), or, without it, the leading edge and membrane bodies "
+            f"the axes are derived from."
+        )
+
+
 def _add_datum(
     spec: mujoco.MjSpec, overlay: dict[str, Any], base_body: str, where: str
 ) -> tuple[str, np.ndarray, np.ndarray]:
@@ -1455,15 +1757,40 @@ def _datum_mesh_check(
 
     :param overlay: The parsed overlay.
     :param where: Where the overlay came from, for error messages.
-    :return: A tuple of the expected reaches of the datum body's mesh along the datum's
-        +x, +y, and +z axes (a (3,) ndarray of floats, in meters), or None for no check,
-        and the tolerance, in meters.
+    :return: A tuple of the expected extents of the datum body's mesh along the datum's
+        x, y, and z axes (a (3,2) ndarray of floats, each row its axis's lowest and
+        highest coordinates, in meters), or None for no check, and the tolerance, in
+        meters.
     """
     entry = overlay.get("datum")
     if not isinstance(entry, dict) or "mesh_extents_m" not in entry:
         return None, _DATUM_MESH_TOLERANCE
     datum_where = f"{where}'s datum"
-    extents_m = _three_numbers(entry, "mesh_extents_m", datum_where)
+    # Three pairs of finite numbers, each pair its axis's lowest and highest
+    # coordinates, in that order.
+    value = entry["mesh_extents_m"]
+    if (
+        not isinstance(value, list)
+        or len(value) != 3
+        or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(
+                isinstance(number, (int, float))
+                and not isinstance(number, bool)
+                and np.isfinite(number)
+                for number in pair
+            )
+            and pair[0] <= pair[1]
+            for pair in value
+        )
+    ):
+        raise ValueError(
+            f'{datum_where}\'s "mesh_extents_m" must be a list of 3 pairs of finite '
+            f"numbers, [[x_min, x_max], [y_min, y_max], [z_min, z_max]], each pair's "
+            f"first no greater than its second."
+        )
+    extents_m = np.array(value, dtype=float)
     tolerance_m = entry.get("mesh_tolerance_m", _DATUM_MESH_TOLERANCE)
     if (
         isinstance(tolerance_m, bool)
@@ -1477,17 +1804,18 @@ def _datum_mesh_check(
 
 
 def _datum_mesh_extents(model: mujoco.MjModel, datum_body: str) -> np.ndarray:
-    """Returns the farthest reach of the datum body's mesh vertices along the datum's
-    +x, +y, and +z axes.
+    """Returns the extents of the datum body's mesh vertices along the datum's x, y, and
+    z axes: each axis's lowest and highest vertex coordinates.
 
     It exists because the datum part's frame comes from the CAD export, and a turned,
     flipped, swapped, or offset frame would silently move every place measured from it.
-    The part's own shape (three arms of different lengths along its axes) shows where
-    its axes really are.
+    The part's own shape (reaching different distances along its axes' six directions)
+    shows where its axes really are.
 
     :param model: The compiled model.
     :param datum_body: The datum's body.
-    :return: A (3,) ndarray of floats representing the reaches, in meters.
+    :return: A (3,2) ndarray of floats, each row an axis's lowest and highest
+        coordinates, in meters.
     """
     body_id = model.body(datum_body).id
     datum_site_id = model.site(_DATUM_SITE).id
@@ -1499,7 +1827,8 @@ def _datum_mesh_extents(model: mujoco.MjModel, datum_body: str) -> np.ndarray:
     mujoco.mju_quat2Mat(datum_quat_matrix, model.site_quat[datum_site_id])
     R_pas_datum_to_body = datum_quat_matrix.reshape(3, 3)
 
-    reaches = np.full(3, -np.inf)
+    lowest = np.full(3, np.inf)
+    highest = np.full(3, -np.inf)
     for geom_id in np.flatnonzero(model.geom_bodyid == body_id):
         if model.geom_type[geom_id] != mujoco.mjtGeom.mjGEOM_MESH:
             continue
@@ -1518,13 +1847,27 @@ def _datum_mesh_extents(model: mujoco.MjModel, datum_body: str) -> np.ndarray:
         vertices_datum = (vertices_body - datumOrigin_body_bodyOrigin) @ (
             R_pas_datum_to_body
         )
-        reaches = np.maximum(reaches, vertices_datum.max(axis=0))
-    if not np.all(np.isfinite(reaches)):
+        lowest = np.minimum(lowest, vertices_datum.min(axis=0))
+        highest = np.maximum(highest, vertices_datum.max(axis=0))
+    if not np.all(np.isfinite(highest)):
         raise ValueError(
             f"The datum's body \"{datum_body}\" has no mesh, so its mesh can't be "
             f"checked."
         )
-    return np.asarray(reaches, dtype=float)
+    return np.column_stack([lowest, highest]).astype(float)
+
+
+def _extents_millimeters(extents_m: np.ndarray) -> str:
+    """Returns mesh extents in meters as x, y, and z ranges in millimeters.
+
+    :param extents_m: A (3,2) ndarray of floats, each row an axis's lowest and highest
+        coordinates, in meters.
+    :return: The text, such as "x -1.00 to 2.00, y -3.00 to 4.00, z 0.00 to 5.00".
+    """
+    return ", ".join(
+        f"{axis} {1000.0 * low:.2f} to {1000.0 * high:.2f}"
+        for axis, (low, high) in zip("xyz", extents_m)
+    )
 
 
 def _sensor_noise(
@@ -1711,6 +2054,7 @@ class RobotDrive:
         "_linkage",
         "_joints",
         "_wing_root_bodies",
+        "_wing_root_sites",
         "_level_gearbox_crank_joint_angle_rad",
         "_rotor_joint",
     )
@@ -1724,6 +2068,7 @@ class RobotDrive:
         linkage: crank_linkage_mod.CrankLinkage,
         joints: _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints,
         wing_root_bodies: dict[str, str],
+        wing_root_sites: dict[str, str],
         level_gearbox_crank_joint_angle_rad: float,
         rotor_joint: str | None,
     ) -> None:
@@ -1736,9 +2081,11 @@ class RobotDrive:
         :param linkage: The drive's CrankLinkage.
         :param joints: The drive's MuJoCoCrankLinkageJoints.
         :param wing_root_bodies: For each wing the drive flaps ("wing", and
-            "mirrored_wing" if it has one) that has a wing block, the name of the CAD
-            body whose frame is the wing's (origin at the leading edge root, x along the
-            span, y aft).
+            "mirrored_wing" if it has one) that has a wing block, the name of its root
+            body, the CAD body its root frame is on (the body that carries its loads).
+        :param wing_root_sites: For the same wings, the name of the MuJoCo site at its
+            root frame: origin at the leading edge root, x axis aft, and y axis along
+            the span, outboard (see _add_wing_root_site).
         :param level_gearbox_crank_joint_angle_rad: The gearbox crank's joint angle at
             which the wings are level (flap angle zero) on the upstroke, in radians.
         :param rotor_joint: The name of the drive's rotor hinge, or None if it has no
@@ -1752,6 +2099,7 @@ class RobotDrive:
         self._linkage = linkage
         self._joints = joints
         self._wing_root_bodies = dict(wing_root_bodies)
+        self._wing_root_sites = dict(wing_root_sites)
         self._level_gearbox_crank_joint_angle_rad = float(
             level_gearbox_crank_joint_angle_rad
         )
@@ -1785,6 +2133,10 @@ class RobotDrive:
     @property
     def wing_root_bodies(self) -> dict[str, str]:
         return dict(self._wing_root_bodies)
+
+    @property
+    def wing_root_sites(self) -> dict[str, str]:
+        return dict(self._wing_root_sites)
 
     @property
     def level_gearbox_crank_joint_angle_rad(self) -> float:
@@ -2204,6 +2556,9 @@ class RobotDescription:
         drive_inputs = []
         snaps: list[str] = []
         mass_report: list[str] = []
+        # Where each wing's root frame's axes came from, by its drive's name and its
+        # joint key, for the datum report.
+        root_frame_sources: dict[tuple[str, str], str] = {}
         for index, entry in enumerate(drive_entries):
             entry_where = f"{where}'s drive {index}"
             if not isinstance(entry, dict):
@@ -2262,8 +2617,9 @@ class RobotDescription:
                 mass_report.extend(
                     f'drive "{name}" rotor: {line}' for line in rotor_report
                 )
-            # The wings: each part's mass from its source.
+            # The wings: each part's mass from its source, and each wing's root frame.
             wing_root_bodies = {}
+            wing_root_sites = {}
             for wing_index, wing_entry in enumerate(entry.get("wings", [])):
                 wing_where = f"{entry_where}'s wing {wing_index}"
                 if not isinstance(wing_entry, dict):
@@ -2281,6 +2637,21 @@ class RobotDescription:
                     spec, wing_entry, joints[joint_key], folder, wing_where
                 )
                 wing_root_bodies[joint_key] = root_body
+                # The wing's outboard direction: the drive's side's, or the other side's
+                # for its mirrored wing.
+                outboard_world = _OUTBOARD_DIRECTIONS[side].copy()
+                if joint_key == "mirrored_wing":
+                    outboard_world[1] = -outboard_world[1]
+                wing_root_sites[joint_key], root_frame_source = _add_wing_root_site(
+                    spec,
+                    wing_entry,
+                    name,
+                    joint_key,
+                    root_body,
+                    outboard_world,
+                    wing_where,
+                )
+                root_frame_sources[(name, joint_key)] = root_frame_source
                 mass_report.extend(
                     f'drive "{name}" {joint_key} {line}' for line in wing_report
                 )
@@ -2295,6 +2666,7 @@ class RobotDescription:
                     rotor_joint,
                     rotor_direction,
                     wing_root_bodies,
+                    wing_root_sites,
                 )
             )
 
@@ -2329,6 +2701,7 @@ class RobotDescription:
             rotor_joint,
             rotor_direction,
             wing_root_bodies,
+            wing_root_sites,
         ) in drive_inputs:
             drive_joints = _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints(
                 model,
@@ -2352,6 +2725,7 @@ class RobotDescription:
                     linkage,
                     drive_joints,
                     wing_root_bodies,
+                    wing_root_sites,
                     _level_joint_angle_rad(drive_joints),
                     rotor_joint,
                 )
@@ -2378,8 +2752,24 @@ class RobotDescription:
             axis=0
         ) / masses.sum()
 
+        # Each wing's root frame must point aft and outboard in this pose. A drive's
+        # mirrored wing is on the other side, so its outboard direction is the drive's
+        # with y negated.
+        for drive in drives:
+            for joint_key, site_name in drive.wing_root_sites.items():
+                outboard_world = _OUTBOARD_DIRECTIONS[drive.side].copy()
+                if joint_key == "mirrored_wing":
+                    outboard_world[1] = -outboard_world[1]
+                _check_wing_root_site(
+                    model,
+                    data,
+                    site_name,
+                    outboard_world,
+                    f'The drive "{drive.name}"\'s {joint_key}',
+                )
+
         # The datum mesh check: the datum part's mesh must reach as far along each of
-        # the datum's axes as the overlay says.
+        # the datum's axes' six directions as the overlay says.
         datum_mesh_line = None
         if datum_mesh_extents_m is not None:
             measured_m = _datum_mesh_extents(model, datum_body)
@@ -2387,17 +2777,17 @@ class RobotDescription:
                 np.abs(measured_m - datum_mesh_extents_m) > datum_mesh_tolerance_m
             ):
                 raise ValueError(
-                    f'The datum\'s body "{datum_body}" has its mesh reaching '
-                    f"{_millimeters(measured_m)} mm along the datum's +x, +y, and +z "
-                    f"axes, but the overlay's mesh_extents_m says "
-                    f"{_millimeters(datum_mesh_extents_m)} mm (tolerance "
+                    f'The datum\'s body "{datum_body}" has its mesh spanning '
+                    f"{_extents_millimeters(measured_m)} mm in the datum's axes, but "
+                    f"the overlay's mesh_extents_m says "
+                    f"{_extents_millimeters(datum_mesh_extents_m)} mm (tolerance "
                     f"{datum_mesh_tolerance_m * 1e3:.2f} mm). The datum part's frame in "
                     f"the export is turned, flipped, or moved, or the body isn't the "
                     f"datum part alone."
                 )
             datum_mesh_line = (
-                f"datum part mesh reaches {_millimeters(measured_m)} mm along +x, +y, "
-                f"and +z (checked)"
+                f"datum part mesh spans {_extents_millimeters(measured_m)} mm "
+                f"(checked)"
             )
 
         # The datum's place in this pose (the wings level): its origin relative to the
@@ -2420,7 +2810,7 @@ class RobotDescription:
                 dtype=float,
             )
 
-        # CgP1 and each wing's leading edge root (its root body's origin) from the
+        # CgP1 and each wing's leading edge root (its root frame's origin) from the
         # datum, for the datum report.
         cgP1_datum_datum = from_datum(cgP1_world_worldOrigin)
         datum_report = [f"CgP1: {_millimeters(cgP1_datum_datum)} mm"]
@@ -2428,10 +2818,19 @@ class RobotDescription:
             datum_report.insert(0, datum_mesh_line)
         for drive in drives:
             for joint_key, root_body in drive.wing_root_bodies.items():
-                ler_datum_datum = from_datum(data.xpos[model.body(root_body).id])
+                root_site_id = model.site(drive.wing_root_sites[joint_key]).id
+                ler_datum_datum = from_datum(data.site_xpos[root_site_id])
+                # The root frame's x and y axes in the datum's axes (the transpose turns
+                # world axes into the datum's).
+                R_pas_root_to_datum = R_pas_datum_to_world.T @ data.site_xmat[
+                    root_site_id
+                ].reshape(3, 3)
                 datum_report.append(
                     f'drive "{drive.name}" {joint_key} leading edge root '
-                    f'("{root_body}"): {_millimeters(ler_datum_datum)} mm'
+                    f'("{root_body}"): {_millimeters(ler_datum_datum)} mm, with root '
+                    f"frame axes {root_frame_sources[(drive.name, joint_key)]}: x "
+                    f"{_direction(R_pas_root_to_datum[:, 0])} and y "
+                    f"{_direction(R_pas_root_to_datum[:, 1])}"
                 )
 
         # Each sensor, with its place in the same pose (the wings level), from the world

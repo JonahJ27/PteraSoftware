@@ -10,7 +10,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from pterasoftware import robot_description
+from pterasoftware import _transformations, robot_description
 from tests.unit.fixtures import robot_description_fixtures as fixtures
 
 
@@ -519,8 +519,273 @@ class TestRobotDescriptionMarkers(_TemporaryFolderTestCase):
             self.robot = self.load(with_rotor=True, with_wings=True)
 
     def test_wing_root_bodies(self) -> None:
-        """Test that the wing's root body is the overlay's."""
-        self.assertEqual(self.robot.drives[0].wing_root_bodies, {"wing": "wing"})
+        """Test that the wing's root body is the overlay's, and its root frame is a site
+        named after the drive and the wing."""
+        drive = self.robot.drives[0]
+        self.assertEqual(drive.wing_root_bodies, {"wing": "wing"})
+        self.assertEqual(drive.wing_root_sites, {"wing": "ptera_flap_wing_root"})
+
+    @staticmethod
+    def _wing_block(**root: Any) -> list[dict[str, Any]]:
+        """Returns the fixture's wing block with the given root frame entries."""
+        return [
+            {
+                "joint": "wing",
+                "parameters_path": "wing.json",
+                "root_body": "wing",
+                **root,
+                "leading_edge": {"body": "wing_leading_edge", "mass_source": "cad"},
+                "membrane": {"body": "wing_membrane", "mass_source": "cad"},
+            }
+        ]
+
+    def _reload(self, **root: Any) -> robot_description.RobotDescription:
+        """Reloads the fixture robot with the wing block's root frame entries."""
+        shutil.rmtree(self.folder, ignore_errors=True)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            return self.load(
+                with_rotor=True,
+                with_wings=True,
+                drive_changes={"wings": self._wing_block(**root)},
+            )
+
+    def test_root_frame_is_placed_by_its_offset_and_angles(self) -> None:
+        """Test that the root frame's site sits at its offset from the root body's
+        origin (in the root body's axes), with its axes turned by its angles, checked at
+        the reference pose against elemental rotations."""
+        offset_m = [0.01, 0.002, -0.003]
+        angles_deg = [5.0, -3.0, 170.0]
+        robot = self._reload(root_offset_m=offset_m, root_angles_izyx_deg=angles_deg)
+        model = robot.model
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        body_id = model.body("wing").id
+        site_id = model.site(robot.drives[0].wing_root_sites["wing"]).id
+        R_pas_body_to_world = data.xmat[body_id].reshape(3, 3)
+
+        # The origin: the body's origin plus the offset turned into world axes.
+        np.testing.assert_allclose(
+            data.site_xpos[site_id],
+            data.xpos[body_id] + R_pas_body_to_world @ np.array(offset_m),
+            atol=1e-15,
+        )
+        # The axes: the body's turned by the angles (columns in world axes).
+        np.testing.assert_allclose(
+            data.site_xmat[site_id].reshape(3, 3),
+            R_pas_body_to_world @ _active_izyx(angles_deg),
+            atol=1e-14,
+        )
+
+    @staticmethod
+    def _fixture_tensor_world(
+        data: mujoco.MjData, body_id: int, full_inertia: list[float]
+    ) -> np.ndarray:
+        """Returns a fixture part's inertia tensor in world axes, built from the
+        fullinertia its MJCF gives (Ixx, Iyy, Izz, Ixy, Ixz, Iyz, in its body's axes)
+        and its body's axes, independently of MuJoCo's principal axes."""
+        ixx, iyy, izz, ixy, ixz, iyz = full_inertia
+        tensor_body = np.array(
+            [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=float
+        )
+        R_pas_body_to_world = data.xmat[body_id].reshape(3, 3)
+        return np.asarray(
+            R_pas_body_to_world @ tensor_body @ R_pas_body_to_world.T, dtype=float
+        )
+
+    def test_root_frame_is_derived_from_the_parts(self) -> None:
+        """Test that, without root angles, the root frame's y axis is the leading edge's
+        least inertia axis pointed outboard, its x axis lies in the membrane's plane
+        (perpendicular to the membrane's greatest inertia axis) pointed aft, and the
+        axes are a right handed orthonormal set.
+
+        The parts' tensors come from the fixture's MJCF (cad_shape scales them, which
+        keeps their axes). The root frame is checked on the wing's hinge body (whose
+        axes are the world's at the reference pose) and on its leading edge body (which
+        the fixture turns), so the frame must be turned into its root body's axes.
+        """
+        for root_body in ("wing", "wing_leading_edge"):
+            with self.subTest(root_body=root_body):
+                self._check_derived_root_frame(root_body)
+
+    def _check_derived_root_frame(self, root_body: str) -> None:
+        """Checks the derived root frame on a root body (see the test above)."""
+        blocks = self._wing_block()
+        blocks[0]["root_body"] = root_body
+        blocks[0]["leading_edge"]["mass_source"] = "cad_shape"
+        blocks[0]["membrane"]["mass_source"] = "cad_shape"
+        shutil.rmtree(self.folder, ignore_errors=True)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            robot = self.load(
+                with_rotor=True, with_wings=True, drive_changes={"wings": blocks}
+            )
+        model = robot.model
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        site_id = model.site(robot.drives[0].wing_root_sites["wing"]).id
+        R_pas_root_to_world = data.site_xmat[site_id].reshape(3, 3)
+        xAxis_world = R_pas_root_to_world[:, 0]
+        yAxis_world = R_pas_root_to_world[:, 1]
+
+        # The leading edge's least inertia axis, and the membrane's greatest.
+        _, leading_edge_axes = np.linalg.eigh(
+            self._fixture_tensor_world(
+                data,
+                model.body("wing_leading_edge").id,
+                [2e-4, 3e-6, 2e-4, 1e-7, 0.0, 2e-8],
+            )
+        )
+        _, membrane_axes = np.linalg.eigh(
+            self._fixture_tensor_world(
+                data,
+                model.body("wing_membrane").id,
+                [1e-4, 8e-5, 1.6e-4, 5e-6, 1e-7, 2e-7],
+            )
+        )
+        self.assertAlmostEqual(
+            abs(float(yAxis_world @ leading_edge_axes[:, 0])), 1.0, places=12
+        )
+        self.assertAlmostEqual(float(xAxis_world @ membrane_axes[:, 2]), 0.0, places=12)
+        # Outboard (the fixture's wing is on the left, its leading edge swept 15 deg,
+        # which turns x with it) and aft.
+        self.assertGreater(float(yAxis_world @ [0.0, -1.0, 0.0]), 0.95)
+        self.assertGreater(float(xAxis_world @ [-1.0, 0.0, 0.0]), 0.95)
+        # A right handed orthonormal set.
+        np.testing.assert_allclose(
+            R_pas_root_to_world.T @ R_pas_root_to_world, np.eye(3), atol=1e-14
+        )
+        self.assertAlmostEqual(
+            float(np.linalg.det(R_pas_root_to_world)), 1.0, places=14
+        )
+
+    def test_root_frame_from_a_part_without_a_clear_axis_raises(self) -> None:
+        """Test that deriving the root frame from a leading edge with no clear least
+        inertia axis (the wing's hinge body, whose inertia is the same about every axis)
+        raises a ValueError, rather than giving a frame turned by round off."""
+        wings = [
+            {
+                "joint": "wing",
+                "parameters_path": "wing.json",
+                "root_body": "wing",
+                "leading_edge": {"body": "wing", "mass_source": "cad"},
+                "membrane": {"body": "wing_membrane", "mass_source": "cad"},
+            }
+        ]
+        shutil.rmtree(self.folder, ignore_errors=True)
+        with self.assertRaisesRegex(ValueError, "no clear least inertia axis"):
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                self.load(
+                    with_rotor=True, with_wings=True, drive_changes={"wings": wings}
+                )
+
+    def _cross_check_warnings(self, **root: Any) -> list[str]:
+        """Reloads the fixture robot with the wing block's root frame entries and
+        returns the root frame cross check's warnings."""
+        shutil.rmtree(self.folder, ignore_errors=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.load(
+                with_rotor=True,
+                with_wings=True,
+                drive_changes={"wings": self._wing_block(**root)},
+            )
+        return [
+            str(warning.message)
+            for warning in caught
+            if "derived from its parts" in str(warning.message)
+        ]
+
+    def test_given_root_angles_are_cross_checked_against_the_parts(self) -> None:
+        """Test that given root angles equal to the derived axes don't warn, that the
+        same angles turned 0.5 deg (inside the 1 deg tolerance) don't warn, and that
+        turned 2 deg about each axis they warn, with the given axes still used.
+
+        It runs on the wing's hinge body (whose axes are the world's at the reference
+        pose) and on its leading edge body (which the fixture turns), so the given axes
+        must be turned into world axes before they are compared.
+        """
+        for root_body in ("wing", "wing_leading_edge"):
+            with self.subTest(root_body=root_body):
+                self._check_cross_check(root_body)
+
+    def _check_cross_check(self, root_body: str) -> None:
+        """Checks the root frame cross check on a root body (see the test above)."""
+        # The derived axes, as angles relative to the root body's axes: the site's
+        # orientation has the root frame's axes as columns in the body's axes, the
+        # passive rotation from the root frame's axes to the body's.
+        robot = self._reload(root_body=root_body)
+        model = robot.model
+        site_id = model.site(robot.drives[0].wing_root_sites["wing"]).id
+        R_pas_root_to_body = np.zeros(9)
+        mujoco.mju_quat2Mat(R_pas_root_to_body, model.site_quat[site_id])
+        derived_deg = _transformations.R_to_angles_izyx(
+            R_pas_root_to_body.reshape(3, 3).T
+        )
+
+        self.assertEqual(
+            self._cross_check_warnings(
+                root_body=root_body, root_angles_izyx_deg=list(derived_deg)
+            ),
+            [],
+        )
+        for axis in range(3):
+            for turn_deg, warns in ((0.5, False), (2.0, True)):
+                with self.subTest(axis=axis, turn_deg=turn_deg):
+                    turned_deg = np.array(derived_deg, dtype=float)
+                    turned_deg[axis] += turn_deg
+                    found = self._cross_check_warnings(
+                        root_body=root_body, root_angles_izyx_deg=list(turned_deg)
+                    )
+                    self.assertEqual(len(found), 1 if warns else 0)
+
+        # The given axes are used, not the derived ones.
+        turned_deg = np.array(derived_deg, dtype=float)
+        turned_deg[0] += 2.0
+        robot = self._reload(root_body=root_body, root_angles_izyx_deg=list(turned_deg))
+        mujoco.mju_quat2Mat(R_pas_root_to_body, robot.model.site_quat[site_id])
+        np.testing.assert_allclose(
+            R_pas_root_to_body.reshape(3, 3), _active_izyx(list(turned_deg)), atol=1e-14
+        )
+
+    def test_given_root_angles_load_without_parts_with_clear_axes(self) -> None:
+        """Test that given root angles load with a leading edge that has no clear least
+        inertia axis (so the cross check is skipped), where deriving would raise."""
+        wings = [
+            {
+                "joint": "wing",
+                "parameters_path": "wing.json",
+                "root_body": "wing",
+                "root_angles_izyx_deg": [0.0, 0.0, 180.0],
+                "leading_edge": {"body": "wing", "mass_source": "cad"},
+                "membrane": {"body": "wing_membrane", "mass_source": "cad"},
+            }
+        ]
+        shutil.rmtree(self.folder, ignore_errors=True)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            robot = self.load(
+                with_rotor=True, with_wings=True, drive_changes={"wings": wings}
+            )
+        self.assertIn("wing", robot.drives[0].wing_root_sites)
+
+    def test_turned_root_frame_raises(self) -> None:
+        """Test that a root frame whose x axis isn't aft or whose y axis isn't outboard
+        (the wing body's own axes, or turned 90 deg too far) raises a ValueError."""
+        for angles_deg in ([0.0, 0.0, 0.0], [0.0, 0.0, 90.0], [90.0, 0.0, 180.0]):
+            with self.subTest(angles_deg=angles_deg):
+                with self.assertRaisesRegex(ValueError, "root frame"):
+                    self._reload(root_angles_izyx_deg=angles_deg)
+
+    def test_bad_root_entries_raise(self) -> None:
+        """Test that a root offset or angles that aren't 3 finite numbers raise a
+        ValueError."""
+        for key in ("root_offset_m", "root_angles_izyx_deg"):
+            for value in ([0.0, 0.0], [0.0, 0.0, float("nan")], "zero"):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        self._reload(**{key: value})
 
     def test_level_crank_angle_levels_the_wings(self) -> None:
         """Test that the level gearbox crank joint angle gives a flap angle of zero."""
@@ -1116,7 +1381,8 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
     def test_mesh_check_catches_a_wrong_frame(self) -> None:
         """Test that the mesh check raises a ValueError for a datum part whose frame
         doesn't match its shape (turned or flipped in the export), for swapped expected
-        reaches, for an offset datum, and for a datum body with no mesh."""
+        extents, for expected extents with a wrong lowest coordinate only, for an offset
+        datum, and for a datum body with no mesh."""
         datum = {
             "body": "datum_part",
             "offset_m": [0.0, 0.0, 0.0],
@@ -1127,7 +1393,13 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
         cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
             ("flipped", datum, {"datum_part_mesh_euler_deg": [180.0, 0.0, 0.0]}),
             ("turned", datum, {"datum_part_mesh_euler_deg": [0.0, 0.0, 90.0]}),
+            ("half turned", datum, {"datum_part_mesh_euler_deg": [0.0, 0.0, 180.0]}),
             ("swapped", {**datum, "mesh_extents_m": [y, x, z]}, {}),
+            (
+                "wrong lowest",
+                {**datum, "mesh_extents_m": [x, [-y[1], y[1]], z]},
+                {},
+            ),
             ("offset", {**datum, "offset_m": [0.002, 0.0, 0.0]}, {}),
             ("no mesh", {**datum, "body": "airframe"}, {}),
         ]
@@ -1142,7 +1414,8 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
 
     def test_bad_datums_raise(self) -> None:
         """Test that a datum on a body that moves relative to the base body, on a
-        missing body, or with a bad placement or tolerance raises a ValueError."""
+        missing body, or with a bad placement, tolerance, or mesh extents raises a
+        ValueError."""
         cases: list[tuple[dict[str, Any], str]] = [
             ({**self.DATUM, "body": "wing"}, "isn't fixed to the base body"),
             ({**self.DATUM, "body": "no_such_body"}, "no body named"),
@@ -1156,6 +1429,21 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
                     "mesh_tolerance_m": -1.0,
                 },
                 "mesh_tolerance_m",
+            ),
+            (
+                {**self.DATUM, "mesh_extents_m": [0.03, 0.02, 0.01]},
+                "mesh_extents_m",
+            ),
+            (
+                {**self.DATUM, "mesh_extents_m": [[0.03, -0.012], [0, 1], [0, 1]]},
+                "mesh_extents_m",
+            ),
+            (
+                {
+                    **self.DATUM,
+                    "mesh_extents_m": [[0.0, float("nan")], [0, 1], [0, 1]],
+                },
+                "mesh_extents_m",
             ),
         ]
         for datum, message in cases:

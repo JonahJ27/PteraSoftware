@@ -65,11 +65,11 @@ SENSORS: list[dict[str, Any]] = [
         "sample_rate_hz": 10,
     },
 ]
-# The datum part: a small part welded to the airframe whose mesh is three arms along its
-# axes, of different lengths (DATUM_PART_EXTENTS, along +x, +y, and +z), so its frame
-# can be checked from its shape.
+# The datum part: a small part welded to the airframe whose mesh is six arms along its
+# axes' six directions, of different lengths (DATUM_PART_EXTENTS, each axis's lowest and
+# highest coordinates), so its frame can be checked from its shape.
 DATUM_PART_POS = [0.04, 0.01, -0.02]
-DATUM_PART_EXTENTS = [0.03, 0.02, 0.01]
+DATUM_PART_EXTENTS = [[-0.012, 0.03], [-0.025, 0.02], [-0.004, 0.01]]
 OUTBOARD = np.array([0.0, -1.0, 0.0], dtype=float)
 UP = np.array([0.0, 0.0, -1.0], dtype=float)
 
@@ -136,8 +136,8 @@ def write_robot_folder_fixture(
     :param sensors: The sensors file's "sensors" list, or None for no sensors file. The
         default is None.
     :param with_datum_part: Whether the CAD has the datum part, a body named
-        "datum_part" welded to the airframe at DATUM_PART_POS, with a mesh of three arms
-        reaching DATUM_PART_EXTENTS along its +x, +y, and +z axes. The default is False.
+        "datum_part" welded to the airframe at DATUM_PART_POS, with a mesh of six arms
+        spanning DATUM_PART_EXTENTS along its axes. The default is False.
     :param datum_part_euler_deg: The datum part's orientation in the airframe's frame
         (MJCF euler angles, in degrees), or None for the airframe's axes. The default is
         None.
@@ -205,10 +205,16 @@ def write_robot_folder_fixture(
     asset = ""
     datum_part = ""
     if with_datum_part:
+        # One vertex at the end of each arm: each axis's lowest and highest coordinate.
+        arm_ends = [
+            value * np.eye(3)[axis]
+            for axis in range(3)
+            for value in DATUM_PART_EXTENTS[axis]
+        ]
         asset = (
-            '<asset><mesh name="datum_part_mesh" vertex="0 0 0 '
-            f"{DATUM_PART_EXTENTS[0]} 0 0 0 {DATUM_PART_EXTENTS[1]} 0 "
-            f'0 0 {DATUM_PART_EXTENTS[2]}"/></asset>'
+            '<asset><mesh name="datum_part_mesh" vertex="'
+            + " ".join(_vector(end) for end in arm_ends)
+            + '"/></asset>'
         )
         datum_part = (
             f'<body name="datum_part" pos="{_vector(DATUM_PART_POS)}" '
@@ -239,7 +245,10 @@ def write_robot_folder_fixture(
         f'<body name="wing" pos="{_vector(shoulder_world)}">'
         f"{inertial}"
         '<joint name="wing_hinge" type="hinge" axis="-1 0 0"/>'
-        '<body name="wing_leading_edge" pos="0 -0.1 -0.03" euler="0.2 0 0.1">'
+        # The leading edge body is turned 30 deg about its length (y) and swept 15 deg
+        # (about z), so its axes are far from the wing's, a root frame on it must be
+        # turned into its axes, and the rotation between them isn't symmetric.
+        '<body name="wing_leading_edge" pos="0 -0.1 -0.03" euler="0.2 30 15">'
         f'<inertial pos="0.002 0.01 0" mass="{CAD_LEADING_EDGE_MASS}" '
         'fullinertia="2e-4 3e-6 2e-4 1e-7 0 2e-8"/>'
         "</body>"
