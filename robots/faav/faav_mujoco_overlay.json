@@ -4,6 +4,13 @@
   "mjcf_path": "cad/FAAV-Assembly.xml",
   "cad_axes": "FRD",
   "base_body": "Carbon-Frame-Bottom_1",
+  "datum": {
+    "description": "The robot's datum: the Body Frame Origin part's frame (x forward, y right, z down), which the loader makes the world origin and axes at the reference pose. mesh_extents_m are the part's mesh's farthest reaches along the datum's +x, +y, and +z axes, which a turned, flipped, or moved frame in a future export would change.",
+    "body": "Body-Frame-Origin_1",
+    "offset_m": [0.0, 0.0, 0.0],
+    "angles_izyx_deg": [0.0, 0.0, 0.0],
+    "mesh_extents_m": [0.045847, 0.013111, 0.0025]
+  },
   "removed_equalities": ["loop_crank_rod"],
   "welded_joints": [
     "Inverted-V-Tail-Assembly-30_1__Revolute-4",
