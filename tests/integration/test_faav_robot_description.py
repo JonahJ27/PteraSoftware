@@ -45,19 +45,22 @@ class TestFaavRobotDescription(unittest.TestCase):
 
     def test_has_one_drive_on_the_left(self) -> None:
         """Test that the FAAV has its one drive, on the left side, with the mirrored
-        wing driven through the gear mesh."""
+        wing driven through the gear mesh and the motor's rotor as its own hinge."""
         self.assertEqual(len(self.robot.drives), 1)
         drive = self.robot.drives[0]
         self.assertEqual(drive.name, "flap")
         self.assertEqual(drive.side, "left")
-        self.assertEqual(len(drive.joints.joint_names), 5)
+        # The gearbox crank, the link's two hinges, the wing, the mirrored wing, and the
+        # rotor.
+        self.assertEqual(len(drive.joints.joint_names), 6)
+        self.assertEqual(drive.rotor_joint, drive.joints.joint_names[-1])
         # The left side in FRD body axes maps the flap plane by a rotation.
         self.assertEqual(drive.joints.handedness, 1.0)
 
     def test_frees_the_base_and_welds_the_tail(self) -> None:
-        """Test that the model has the free joint (7 qpos) and only the five mechanism
-        hinges, so the tail is welded."""
-        self.assertEqual(self.robot.model.nq, 12)
+        """Test that the model has the free joint (7 qpos) and only the six mechanism
+        hinges (the rotor's among them), so the tail is welded."""
+        self.assertEqual(self.robot.model.nq, 13)
         self.assertEqual(self.robot.model.neq, 0)
 
     def test_snaps_only_float_precision(self) -> None:

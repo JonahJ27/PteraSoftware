@@ -194,8 +194,10 @@ draw.webp
 !/robots/*/*.json
 
 # Each robot's CAD export (its MJCF, URDF, and meshes) stays out of version control,
-# because it is the hardware's design and this repository is public.
+# because it is the hardware's design and this repository is public. cad/ holds the
+# current export, and cad_*/ (for example cad_v1/) keeps earlier ones.
 /robots/*/cad/
+/robots/*/cad_*/
 
 # These are the Claude's documentation files to ignore.
 /docs/CLAUDE_*.md
