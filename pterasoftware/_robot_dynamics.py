@@ -59,7 +59,7 @@ zero).
 from __future__ import annotations
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import mujoco
 import numpy as np
@@ -88,6 +88,8 @@ class RobotDynamics:
         "_mass_matrix",
         "_reduced_velocity",
         "_drive_forces",
+        "_drive_force_function",
+        "_applied_drive_forces",
         "_actuated_positions",
         "_body_wrenches",
         "_reduced_acceleration",
@@ -175,6 +177,14 @@ class RobotDynamics:
         self._mass_matrix = np.zeros((model.nv, model.nv))
         self._reduced_velocity = np.zeros(reduced_count)
         self._drive_forces = np.zeros(len(robot.drives))
+        # An optional function of the time and each drive's gearbox crank angle and rate
+        # that gives the drive forces at every evaluation (continuous control); while it
+        # is None, the held drive forces apply.
+        self._drive_force_function: (
+            Callable[[float, np.ndarray, np.ndarray], np.ndarray] | None
+        ) = None
+        # The drive forces the last evaluation applied, whichever their source.
+        self._applied_drive_forces = np.zeros(len(robot.drives))
         self._actuated_positions = tuple(actuated_positions)
         self._body_wrenches: list[tuple[int, np.ndarray, np.ndarray]] = []
         self._reduced_acceleration = np.zeros(reduced_count)
@@ -277,8 +287,11 @@ class RobotDynamics:
                 float(angle_rad)
             )
         self._reduced_velocity = np.concatenate([base_qvel, rates_rad])
-        # Evaluate there, which also sets qvel, qacc, and the xfrc_applied.
-        self._reduced_acceleration = self._evaluate(self._reduced_velocity)
+        # Evaluate there, at the data's time, which also sets qvel, qacc, and the
+        # xfrc_applied.
+        self._reduced_acceleration = self._evaluate(
+            self._reduced_velocity, float(data.time)
+        )
 
     def set_drive_forces(self, drive_forces: np.ndarray | Sequence[float]) -> None:
         """Sets each drive's generalized force along its gearbox crank joint angle, held
@@ -291,6 +304,31 @@ class RobotDynamics:
         if drive_forces.shape != (len(self._robot.drives),):
             raise ValueError("set_drive_forces takes one force per drive.")
         self._drive_forces = drive_forces.copy()
+
+    def set_drive_force_function(
+        self, function: Callable[[float, np.ndarray, np.ndarray], np.ndarray] | None
+    ) -> None:
+        """Sets a function that gives the drive forces at every evaluation, or None to
+        go back to the held drive forces (set_drive_forces).
+
+        It exists for continuous control: a controller evaluated at every RK4 stage, at
+        the stage's own time and state, as a FlapDrive's is inside its integrator,
+        rather than held over each step.
+
+        :param function: None, or a callable taking the time (s), each drive's gearbox
+            crank joint angle (rad), and each drive's gearbox crank joint rate (rad/s),
+            the last two as (number of drives,) ndarrays, and returning each drive's
+            generalized force along its gearbox crank joint angle (N*m) as a (number of
+            drives,) array.
+        :return: None
+        """
+        self._drive_force_function = function
+
+    @property
+    def applied_drive_forces(self) -> np.ndarray:
+        """The drive forces (N*m, along each gearbox crank joint angle) that the last
+        evaluation applied, from the held forces or the drive force function."""
+        return np.array(self._applied_drive_forces, dtype=float)
 
     def set_body_wrenches(
         self, body_wrenches: dict[str, tuple[np.ndarray, np.ndarray]]
@@ -337,7 +375,9 @@ class RobotDynamics:
         self._data.qpos[:] = state[:nq]
         self._reduced_velocity = np.array(state[nq:-1], dtype=float)
         self._data.time = float(state[-1])
-        self._reduced_acceleration = self._evaluate(self._reduced_velocity)
+        self._reduced_acceleration = self._evaluate(
+            self._reduced_velocity, float(self._data.time)
+        )
 
     def step(self, h: float) -> None:
         """Advances the robot by one step of length h with RK4 on the reduced state, the
@@ -409,11 +449,14 @@ class RobotDynamics:
         # forces zeroed, so qfrc_smooth holds only the body wrenches, gravity, and the
         # Coriolis and centrifugal terms.
         drive_forces = self._drive_forces
+        drive_force_function = self._drive_force_function
         self._drive_forces = np.zeros(drive_count)
+        self._drive_force_function = None
+        time = float(self._data.time)
         try:
             # With the base held its velocity is still the state's, but its acceleration
             # is zero, so only the drives' columns of T carry acceleration.
-            hessian_term = self._prepare(self._reduced_velocity)
+            hessian_term = self._prepare(self._reduced_velocity, time)
             drive_map = self._velocity_map[:, _BASE_DOF_COUNT:]
             mass_matrix = self._mass_matrix
             smooth_forces = self._data.qfrc_smooth
@@ -424,9 +467,11 @@ class RobotDynamics:
             qacc = drive_map @ accelerations + hessian_term
             forces = drive_map.T @ (mass_matrix @ qacc - smooth_forces)
         finally:
-            # Put the drive forces back, and the data's forces with them.
+            # Put the drive forces (and the function) back, and the data's forces with
+            # them.
             self._drive_forces = drive_forces
-            self._prepare(self._reduced_velocity)
+            self._drive_force_function = drive_force_function
+            self._prepare(self._reduced_velocity, time)
         return np.asarray(forces, dtype=float)
 
     def _rk4(self, h: float, mode: str) -> np.ndarray | None:
@@ -465,6 +510,8 @@ class RobotDynamics:
             [qpos0[drive.joints.qpos_indices[0]] for drive in drives], dtype=float
         )
         velocity0 = self._reduced_velocity.copy()
+        # The step's start time, for each stage's own time (the drive force function's).
+        time0 = float(data.time)
 
         def stage_qpos(
             position: np.ndarray, rotation: np.ndarray, angles_rad: np.ndarray
@@ -525,10 +572,12 @@ class RobotDynamics:
             # acceleration (and, held, the holder's wrench).
             data.qpos[:] = stage_qpos(position, rotation, angles_rad)
             if held:
-                acceleration, wrench = self._evaluate_held(velocity)
+                acceleration, wrench = self._evaluate_held(
+                    velocity, time0 + fraction * h
+                )
                 wrenches.append(wrench)
             else:
-                acceleration = evaluate(velocity)
+                acceleration = evaluate(velocity, time0 + fraction * h)
             accelerations.append(acceleration)
             stage_rates.append(rates(rotation, velocity))
 
@@ -549,18 +598,22 @@ class RobotDynamics:
         self._reduced_velocity = velocity0 + h * mean(accelerations)
         # Evaluate at the new state, so qvel, qacc, and the xfrc_applied are its.
         if held:
-            self._reduced_acceleration, _ = self._evaluate_held(self._reduced_velocity)
+            self._reduced_acceleration, _ = self._evaluate_held(
+                self._reduced_velocity, time0 + h
+            )
         else:
-            self._reduced_acceleration = evaluate(self._reduced_velocity)
-        data.time += h
+            self._reduced_acceleration = evaluate(self._reduced_velocity, time0 + h)
+        data.time = time0 + h
         return mean(wrenches) if held else None
 
-    def _prepare(self, reduced_velocity: np.ndarray) -> np.ndarray:
+    def _prepare(self, reduced_velocity: np.ndarray, time: float) -> np.ndarray:
         """At the data's qpos (with every linkage closed) and a reduced velocity, fills
         the velocity map, sets qvel, the drive forces, and the body wrenches, and runs
         MuJoCo's forward dynamics up to its smooth forces.
 
         :param reduced_velocity: The reduced velocity.
+        :param time: The time of the evaluation (s), which the drive force function
+            gets.
         :return: The Hessian term (each mechanism hinge's second derivative times its
             drive's rate squared, zero for the base), a (nv,) ndarray of floats.
         """
@@ -570,6 +623,30 @@ class RobotDynamics:
         hessian_term = np.zeros(model.nv)
         # The drives' forces are rewritten below, so clear the last evaluation's.
         data.qfrc_applied[:] = 0.0
+        # The drive forces for this evaluation: the function's at this time and state
+        # (continuous control), or the held ones.
+        drive_count = len(self._robot.drives)
+        if self._drive_force_function is not None:
+            crank_angles = np.array(
+                [
+                    data.qpos[drive.joints.qpos_indices[0]]
+                    for drive in self._robot.drives
+                ],
+                dtype=float,
+            )
+            crank_rates = np.array(reduced_velocity[_BASE_DOF_COUNT:], dtype=float)
+            drive_forces = np.asarray(
+                self._drive_force_function(time, crank_angles, crank_rates), dtype=float
+            )
+            if drive_forces.shape != (drive_count,) or not np.all(
+                np.isfinite(drive_forces)
+            ):
+                raise ValueError(
+                    "The drive force function must return one finite force per drive."
+                )
+        else:
+            drive_forces = self._drive_forces
+        self._applied_drive_forces = np.array(drive_forces, dtype=float)
         for position, drive in enumerate(self._robot.drives):
             # This drive's hinges (where their velocities sit in qvel), and their first
             # and second derivatives with respect to its gearbox crank joint angle, at
@@ -591,7 +668,7 @@ class RobotDynamics:
             # times the gearbox crank's motion.
             actuated = self._actuated_positions[position]
             data.qfrc_applied[dofs[actuated]] = (
-                self._drive_forces[position] / jacobian[actuated]
+                drive_forces[position] / jacobian[actuated]
             )
         # Every joint's velocity from the reduced one: qvel = T u, so each hinge's rate
         # is exactly its Jacobian times its crank's rate.
@@ -611,14 +688,16 @@ class RobotDynamics:
         mujoco.mj_fullM(model, data, self._mass_matrix)
         return hessian_term
 
-    def _evaluate(self, reduced_velocity: np.ndarray) -> np.ndarray:
+    def _evaluate(self, reduced_velocity: np.ndarray, time: float) -> np.ndarray:
         """Returns the reduced acceleration at the data's qpos and a reduced velocity,
         and sets qvel and qacc there.
 
         :param reduced_velocity: The reduced velocity.
+        :param time: The time of the evaluation (s), which the drive force function
+            gets.
         :return: The reduced acceleration.
         """
-        hessian_term = self._prepare(reduced_velocity)
+        hessian_term = self._prepare(reduced_velocity, time)
         velocity_map = self._velocity_map
         # M, the mass matrix of every body as if every joint were free (nv by nv).
         mass_matrix = self._mass_matrix
@@ -639,16 +718,18 @@ class RobotDynamics:
         self._data.qacc[:] = velocity_map @ acceleration + hessian_term
         return np.asarray(acceleration, dtype=float)
 
-    def _evaluate_locked(self, reduced_velocity: np.ndarray) -> np.ndarray:
+    def _evaluate_locked(self, reduced_velocity: np.ndarray, time: float) -> np.ndarray:
         """Returns the reduced acceleration with every drive locked (its acceleration
         zero) at the data's qpos and a reduced velocity whose drive rates are zero, and
         sets qvel and qacc there.
 
         :param reduced_velocity: The reduced velocity, its drive rates zero.
+        :param time: The time of the evaluation (s), which the drive force function
+            gets.
         :return: The reduced acceleration (zero for the drives).
         """
         # With the drives' rates zero, the Hessian term is zero too.
-        hessian_term = self._prepare(reduced_velocity)
+        hessian_term = self._prepare(reduced_velocity, time)
         mass_matrix = self._mass_matrix
         smooth_forces = self._data.qfrc_smooth
         # Only the base's columns of T (the identity on the base's rows): the base's
@@ -666,17 +747,19 @@ class RobotDynamics:
         return np.concatenate([base_acceleration, np.zeros(drive_count)])
 
     def _evaluate_held(
-        self, reduced_velocity: np.ndarray
+        self, reduced_velocity: np.ndarray, time: float
     ) -> tuple[np.ndarray, np.ndarray]:
         """Returns the reduced acceleration with the base held (its acceleration zero)
         at the data's qpos and a reduced velocity, and the holder's wrench, and sets
         qvel and qacc there.
 
         :param reduced_velocity: The reduced velocity.
+        :param time: The time of the evaluation (s), which the drive force function
+            gets.
         :return: The reduced acceleration (zero for the base), and the holder's wrench,
             a (6,) ndarray of floats (see step_held).
         """
-        hessian_term = self._prepare(reduced_velocity)
+        hessian_term = self._prepare(reduced_velocity, time)
         mass_matrix = self._mass_matrix
         smooth_forces = self._data.qfrc_smooth
         # Only the drives' columns: T_d' M (T_d a_d + b) = T_d' f, the base's
