@@ -1,8 +1,7 @@
 """This module contains functions to write robot folders for testing RobotFlapDrives: a
-robot with a drive on the left, on the right, or on both sides (one motor and crank.
-
-linkage per wing, as the pterosaur has), so the right side's mirrored map (handedness
--1) and several drives at once are covered.
+robot with a drive on the left, on the right, or on both sides (one motor and crank
+linkage per wing, as the pterosaur has), so the right side's mirrored map (handedness -1)
+and several drives at once are covered.
 """
 
 import json
