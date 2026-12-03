@@ -160,67 +160,27 @@ leading_edge_y_mm = wing_parameters["leading_edge_y_mm"]
 trailing_edge_x_mm = wing_parameters["trailing_edge_x_mm"]
 trailing_edge_y_mm = wing_parameters["trailing_edge_y_mm"]
 
-# Put a WingCrossSection at every spanwise station where the leading or the trailing
+# Mesh the main Wing from the wing file's outline and its meshing block with
+# multibody_airplane's outline_wing_cross_sections, which the robot model's builder uses
+# too, so both mesh a wing file the same way. With uniform spanwise spacing it does the
+# following.
+#
+# It puts a WingCrossSection at every spanwise station where the leading or the trailing
 # edge has a point, so that the Wing's straight edges between WingCrossSections trace
-# the outline's points exactly. A leading edge point within MERGE_TOLERANCE_MM of a
+# the outline's points exactly. A leading edge point within merge_tolerance_mm of a
 # trailing edge point is merged into that point's station instead of making a
 # WingCrossSection a few millimeters wide. (The FAAV wing's only leading edge points are
 # at its root and tip, which are also trailing edge points.)
-MERGE_TOLERANCE_MM = wing_parameters["meshing"]["merge_tolerance_mm"]
-station_y_mm = sorted(
-    set(trailing_edge_y_mm)
-    | {
-        y
-        for y in leading_edge_y_mm
-        if min(abs(y - other) for other in trailing_edge_y_mm) > MERGE_TOLERANCE_MM
-    }
-)
-station_leading_edge_x_mm = np.interp(
-    station_y_mm, leading_edge_y_mm, leading_edge_x_mm
-)
-station_trailing_edge_x_mm = np.interp(
-    station_y_mm, trailing_edge_y_mm, trailing_edge_x_mm
-)
-
+#
 # The FAAV wing's chord is zero at the tip, where its leading and trailing edges meet,
 # but a WingCrossSection's chord must be positive, so the tip WingCrossSection gets a
-# small chord (ROOT_CHORD, the smallest chord a station can have) instead. Each section
-# between WingCrossSections gets spanwise panels about SPANWISE_PANEL_WIDTH wide.
-ROOT_CHORD = wing_parameters["meshing"]["root_chord_m"]
-SPANWISE_PANEL_WIDTH = wing_parameters["meshing"]["spanwise_panel_width_m"]
-wing_cross_sections = []
-for i, y_mm in enumerate(station_y_mm):
-    chord = max(
-        (station_trailing_edge_x_mm[i] - station_leading_edge_x_mm[i]) * SCALE_M_PER_MM,
-        ROOT_CHORD,
-    )
-    last = i == len(station_y_mm) - 1
-    if i == 0:
-        Lp_Wcsp_Lpp = (0.0, 0.0, 0.0)
-    else:
-        Lp_Wcsp_Lpp = (
-            (station_leading_edge_x_mm[i] - station_leading_edge_x_mm[i - 1])
-            * SCALE_M_PER_MM,
-            (y_mm - station_y_mm[i - 1]) * SCALE_M_PER_MM,
-            0.0,
-        )
-    num_spanwise_panels = None
-    if not last:
-        section_width = (station_y_mm[i + 1] - y_mm) * SCALE_M_PER_MM
-        num_spanwise_panels = max(1, round(section_width / SPANWISE_PANEL_WIDTH))
-    wing_cross_sections.append(
-        ps.geometry.wing_cross_section.WingCrossSection(
-            num_spanwise_panels=num_spanwise_panels,
-            chord=chord,
-            Lp_Wcsp_Lpp=Lp_Wcsp_Lpp,
-            angles_Wcsp_to_Wcs_ixyz=(0.0, 0.0, 0.0),
-            control_surface_symmetry_type="symmetric",
-            control_surface_hinge_point=0.75,
-            control_surface_deflection=0.0,
-            spanwise_spacing=None if last else "uniform",
-            airfoil=ps.geometry.airfoil.Airfoil(name=wing_parameters["airfoil"]),
-        )
-    )
+# small chord (root_chord_m, the smallest chord a station can have) instead. Each
+# section between WingCrossSections gets spanwise panels about spanwise_panel_width_m
+# wide.
+wing_meshing = wing_parameters["meshing"]
+wing_cross_sections = ps.multibody_airplane.outline_wing_cross_sections(
+    wing_parameters, control_surface_symmetry_type="symmetric"
+)
 
 # Define the FAAV wing's mass properties, which have two parts (see
 # faav_small_wing.json). The leading edge is a flat carbon fiber plate (the blade
@@ -260,7 +220,7 @@ example_airplane = ps.geometry.airplane.Airplane(
             wing_cross_sections=wing_cross_sections,
             name="Main Wing",
             Ler_Gs_Cgs=(
-                station_leading_edge_x_mm[0] * SCALE_M_PER_MM,
+                leading_edge_x_mm[0] * SCALE_M_PER_MM,
                 ROOT_OFFSET_Y,
                 0.0,
             ),
@@ -270,8 +230,8 @@ example_airplane = ps.geometry.airplane.Airplane(
             symmetryNormal_G=(0.0, 1.0, 0.0),
             symmetryPoint_G_Cg=(0.0, 0.0, 0.0),
             explode_into_strips=True,
-            num_chordwise_panels=6,
-            chordwise_spacing="uniform",
+            num_chordwise_panels=wing_meshing["num_chordwise_panels"],
+            chordwise_spacing=wing_meshing["chordwise_spacing"],
         ),
     ],
     name="Example Airplane",

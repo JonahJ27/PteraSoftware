@@ -278,7 +278,7 @@ What it records:
 - `seed_crank_angle_differences_rad`: per drive, for each time step after the first, the accepted pass's crank angle minus the seed pass's, which built the geometry. The two differ because the trials change the airframe's motion. It is exactly zero while the airframe is held, since both passes then run the same loads from the same state. Strongly coupling the flap (option S, the plan's stage 4) puts the crank's state in the trials and removes it.
 - The flap histories, from `RobotFlapDrives`' samples. `flap_transmission_torques` holds NaN from the start: the robot has no single transmission torque, since its linkage's loads are inside MuJoCo.
 
-Placing the `Airplane` on the robot:
+Placing the `Airplane` on the robot (`build_multibody_airplane` in `pterasoftware/multibody_airplane.py` does all of this from the robot and each drive's wing file, and returns `wing_bodies` and each drive's Wing indices with the `Airplane`):
 
 - Each `Wing` on a drive's wing must sit on the robot's wing at the first time step. `RobotLoads.check_wing_geometry` checks it there and warns over 1 mm or 0.5 deg.
 - A symmetric or mirror only `Wing`'s plane of symmetry must be the robot's centerline (midway between the two wings' root frames), not a plane through CgP1. A robot whose masses aren't symmetric has CgP1 off its centerline: the FAAV's is 3.84 mm right of it, so a plane through CgP1 puts the mirrored left `Wing` 7.68 mm off the robot's left wing. The same holds for the tail's plane.

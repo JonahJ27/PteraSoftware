@@ -129,6 +129,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `free_flight_multibody_flap_driven_aeroelastic_unsteady_problem.py`: `FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem` class, which flies a `RobotDescription`'s multibody MuJoCo model in free flight (beta: the flap angles fixed across each time step's sub-iteration, from a seed pass)
     - `free_flight_unsteady_ring_vortex_lattice_method.py`: Free flight UVLM solver subclass with six-DOF MuJoCo coupling
     - `motor_saturation.py`: `MotorSaturationController` class, which limits the torque a motor, its controller, and its gearbox can apply
+    - `multibody_airplane.py`: `MultibodyAirplane` class and `build_multibody_airplane`, which build a robot's Airplane for the multibody free flight problem, its Wings placed on the robot's root frames with every plane of symmetry at the robot's centerline, and `outline_wing_cross_sections`, which meshes a wing file's outline (beta)
     - `operating_point.py`: `OperatingPoint` class
     - `output.py`: Visualization and results processing
     - `problems.py`: `SteadyProblem` and `UnsteadyProblem` classes

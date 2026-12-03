@@ -27,6 +27,7 @@ This document describes the consistent pattern of immutability and lazy caching 
 - `RobotFlapDrives`
 - `RobotWorld`
 - `FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem`
+- `MultibodyAirplane`
 
 The `Core*` classes live in `pterasoftware/_core.py` and own the shared slots and properties. The public classes extend their core parents, sometimes adding additional slots and sometimes inheriting everything with an empty `__slots__`. See each class section below for details on which attributes are defined at which level.
 
@@ -910,6 +911,12 @@ The flap histories it inherits are filled from the robot, and `flap_transmission
 
 ---
 
+
+## `MultibodyAirplane` Class (`multibody_airplane.py`)
+
+`MultibodyAirplane` holds a robot's Airplane with the robot body that carries each of its Wings' loads and the Wings each drive flaps, as `build_multibody_airplane` returns them. It is fully immutable: `airplane`, `wing_bodies` (a tuple), `drive_wing_indices` (a tuple of tuples), and `symmetryPoint_G_Cg` (a read-only array) are set in `__init__` and exposed by read-only properties. The `Airplane` itself follows its own class's rules. `airplane_movement` builds a new `AeroelasticAirplaneMovement` on each call and changes nothing.
+
+---
 
 ## Solver Classes (Not Covered Above)
 

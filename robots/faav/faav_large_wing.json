@@ -25,10 +25,13 @@
     "damping_constant_N_m_s_per_rad": 1000.0
   },
   "meshing": {
-    "description": "How the outline becomes Ptera Software WingCrossSections. Leading edge points within merge_tolerance_mm of a trailing edge point share its station. The root chord replaces any zero chord (here only the tip's, as the root chord is half the wing's length). root_offset_y_m is each root's (and shoulder's) distance from the plane of symmetry, half of the FAAV's 25.30 mm center to center root spacing. Each wing flaps about its own root.",
+    "description": "How the outline becomes Ptera Software WingCrossSections. Leading edge points within merge_tolerance_mm of a trailing edge point share its station. The root chord replaces any zero chord (here only the tip's, as the root chord is half the wing's length). root_offset_y_m is each root's (and shoulder's) distance from the plane of symmetry, half of the FAAV's 25.30 mm center to center root spacing. Each wing flaps about its own root. num_chordwise_panels is the number of panels along the chord, and chordwise_spacing their spacing (\"uniform\" or \"cosine\"). spanwise_panel_width_m sets the number of spanwise panels (the span over it, rounded). spanwise_spacing is their spacing along the whole span: \"uniform\" meshes each outline section by its width, and \"cosine\" places the stations on a cosine over the whole span, clustered at the root and the tip, with the outline interpolated between them. multibody_airplane's outline_wing_cross_sections reads this block, for both the flap driven examples and the robot model's builder.",
     "merge_tolerance_mm": 1.5,
     "root_chord_m": 0.005,
+    "num_chordwise_panels": 6,
+    "chordwise_spacing": "uniform",
     "spanwise_panel_width_m": 0.02,
+    "spanwise_spacing": "uniform",
     "root_offset_y_m": 0.01265
   }
 }
