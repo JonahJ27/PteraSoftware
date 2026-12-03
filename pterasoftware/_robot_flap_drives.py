@@ -461,6 +461,56 @@ class RobotFlapDrives:
             forces[index] = force * gear_ratio * direction
         return forces
 
+    def motor_loop_gains(self, index: int) -> tuple[float, float]:
+        """Returns a drive's motor loop's gains at the current state: how much the
+        torque on the motor falls per unit of motor angle and of motor rate, measured by
+        probing its controller and actuator.
+
+        It exists because RobotDynamics' RK4 is explicit, so the closed loop of the
+        motor and its controller must be stable at the MuJoCo step, and that needs the
+        loop's gains, which live inside the user's actuator function. The probe finds
+        them wherever they are (a proportional and derivative law, or anything else),
+        linearized at the current state. The actuator's force is probed with the motor
+        angle and rate each nudged up and down (central differences), and the
+        FlapDrive's viscous actuator_damping is added to the rate gain, since it damps
+        the motor too. The state (the engine's, the controllers', and every actuator
+        state holder's) is saved before the probe and restored after it, so the probe
+        changes nothing. With a saturating actuator already at its limit, the gains read
+        low (the clipped force doesn't change), so the check they feed is only as good
+        as the state they are probed at.
+
+        :param index: The drive's position in the robot's drives.
+        :return: A tuple of the position gain (N*m/rad at the motor) and the rate gain
+            (N*m*s/rad at the motor).
+        """
+        flap_drive = self._flap_drives[index]
+        state = self.save_state()
+        time = self._dynamics.time
+        motor_angle, motor_rate = self.motor_state(index)
+        # Each nudge, small against the state's own size, in rad and rad/s.
+        angle_step = 1e-6 * max(1.0, abs(motor_angle))
+        rate_step = 1e-6 * max(1.0, abs(motor_rate))
+        try:
+            # The force falls as the angle and the rate rise for a stabilizing loop, so
+            # each gain is the force's slope with its sign flipped.
+            position_gain = -(
+                self._controller_force(
+                    index, time, motor_angle + angle_step, motor_rate
+                )
+                - self._controller_force(
+                    index, time, motor_angle - angle_step, motor_rate
+                )
+            ) / (2.0 * angle_step)
+            rate_gain = -(
+                self._controller_force(index, time, motor_angle, motor_rate + rate_step)
+                - self._controller_force(
+                    index, time, motor_angle, motor_rate - rate_step
+                )
+            ) / (2.0 * rate_step)
+        finally:
+            self.restore_state(state)
+        return float(position_gain), float(rate_gain + flap_drive.actuator_damping)
+
     def _controller_force(
         self, index: int, time: float, motor_angle: float, motor_rate: float
     ) -> float:

@@ -254,7 +254,7 @@ What it takes:
 - `robot`: the `RobotDescription`. The problem's mass and inertia come from it (the whole robot's mass, and its inertia about CgP1 in body axes with every drive's wings level), so it takes no `mass`, `I_BP1_CgP1`, `integrator`, `extra_xml`, or `mujoco_assets`. The `Airplane`'s weight must still equal the mass times the magnitude of `g_E`.
 - `wing_bodies`: one entry per `Wing` of the first `Airplane`, in order: the robot body that carries its loads (a drive's wing's root body, as `RobotDrive.wing_root_bodies` gives it), or `None` for the base body (a `Wing` no drive flaps, such as a tail surface). Each `FlapDrive`'s `Wing`s must be on its own drive's wing root bodies.
 - `flap_drives`: one `FlapDrive` per robot drive, in the robot's drive order.
-- `mujoco_step_s`: the longest MuJoCo step (1 ms by default). Each time step is split into the fewest equal MuJoCo steps no longer than it (`mujoco_steps_per_time_step`, 8 for the FAAV's 7.4 ms time step).
+- `mujoco_step_s`: the longest MuJoCo step (0.25 ms by default). Each time step is split into the fewest equal MuJoCo steps no longer than it (`mujoco_steps_per_time_step`, 30 for the FAAV's 7.4 ms time step). It must be under each drive's stability limit (`mujoco_step_limits_s`, from its controller's gains and its rotor's inertia), or the problem warns; see [Multibody Dynamics](MULTIBODY_DYNAMICS.md).
 - `control_period_s`: the controllers' period, or `None` for continuous control (see `RobotFlapDrives`).
 
 The robot starts at the initial `OperatingPoint`'s state, through `RobotWorld.base_state`, with each drive's motor at its `FlapDrive`'s initial state. MuJoCo's gravity is the `OperatingPoint`'s `g_E`, set through `RobotWorld.set_gravity`, so it acts on every body.

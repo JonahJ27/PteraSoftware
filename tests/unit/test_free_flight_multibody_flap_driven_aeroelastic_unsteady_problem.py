@@ -1,6 +1,7 @@
 """This module contains classes to test
 FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem."""
 
+import math
 import re
 import types
 import unittest
@@ -18,6 +19,7 @@ from pterasoftware import (
 from tests.unit.fixtures import (
     free_flight_multibody_flap_driven_aeroelastic_unsteady_problem_fixtures as fixtures,
 )
+from tests.unit.fixtures import robot_description_fixtures
 
 # The held body comparison's run: two flaps held, then one free time step (which builds
 # nothing after it), with the fluid torque acting after two time steps.
@@ -479,6 +481,380 @@ class TestRobotProblem(unittest.TestCase):
         npt.assert_array_equal(dynamics.data.qpos, first[0])
         npt.assert_array_equal(dynamics.data.qvel, first[1])
         self.assertEqual(dynamics.time, first[2])
+
+
+def _brute_force_rk4_limit_s(
+    motor_inertia: float, position_gain: float, rate_gain: float
+) -> float:
+    """Returns the longest step at which RK4 keeps the linear loop I e'' = -kp e - kd
+    e' stable, found independently of _rk4_stable_step_s: RK4's one step matrix for x'
+    = A x is the Taylor series of e^(A h) to fourth order, and the step is stable while
+    its spectral radius is at most 1, bisected over h."""
+    A = np.array(
+        [[0.0, 1.0], [-position_gain / motor_inertia, -rate_gain / motor_inertia]]
+    )
+
+    def stable(h: float) -> bool:
+        Ah = A * h
+        step_matrix = (
+            np.eye(2)
+            + Ah
+            + Ah @ Ah / 2.0
+            + Ah @ Ah @ Ah / 6.0
+            + Ah @ Ah @ Ah @ Ah / 24.0
+        )
+        return bool(np.max(np.abs(np.linalg.eigvals(step_matrix))) <= 1.0 + 1e-12)
+
+    low, high = 0.0, 1.0
+    while stable(high):
+        high *= 2.0
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        if stable(middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+class TestMujocoStepStability(unittest.TestCase):
+    """This is a class with functions to test the MuJoCo step's stability limit: the
+    limit itself, the probe of the controller's gains, and the warning."""
+
+    robot: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Load the test robot once."""
+        cls.robot = fixtures.load_robot_fixture()
+
+    def test_limit_matches_brute_force_rk4(self) -> None:
+        """Test that the limit is where RK4's step matrix on the linear loop stops being
+        stable, for an overdamped loop (the FAAV's gains), an underdamped one, a gentle
+        one, and a pure rate gain, which is 2.785 / (kd / I) exactly."""
+        inertia = robot_description_fixtures.ROTOR_INERTIA
+        for position_gain, rate_gain in (
+            (1.0, 0.01),
+            (1.0, 1e-4),
+            (2e-3, 2e-5),
+            (0.0, 0.01),
+        ):
+            with self.subTest(position_gain=position_gain, rate_gain=rate_gain):
+                self.assertAlmostEqual(
+                    robot_problem_mod._rk4_stable_step_s(
+                        inertia, position_gain, rate_gain
+                    )
+                    / _brute_force_rk4_limit_s(inertia, position_gain, rate_gain),
+                    1.0,
+                    places=9,
+                )
+        # RK4's stability region meets the negative real axis at -2.785293563405282.
+        self.assertAlmostEqual(
+            robot_problem_mod._rk4_stable_step_s(inertia, 0.0, 0.01)
+            / (2.785293563405282 / (0.01 / inertia)),
+            1.0,
+            places=9,
+        )
+
+    def test_no_limit_without_inertia_gains_or_a_stable_loop(self) -> None:
+        """Test that the limit is infinite with no inertia, no gains, or a loop that is
+        unstable whatever the step (a negative gain)."""
+        for inertia, position_gain, rate_gain in (
+            (0.0, 1.0, 0.01),
+            (1e-6, 0.0, 0.0),
+            (1e-6, -1.0, 0.01),
+            (1e-6, 1.0, -0.01),
+        ):
+            with self.subTest(
+                inertia=inertia, position_gain=position_gain, rate_gain=rate_gain
+            ):
+                self.assertEqual(
+                    robot_problem_mod._rk4_stable_step_s(
+                        inertia, position_gain, rate_gain
+                    ),
+                    math.inf,
+                )
+
+    def test_probe_measures_the_controllers_gains(self) -> None:
+        """Test that the probe gives a pure proportional and derivative controller's
+        gains (a linear law, so the central differences are exact to round off) and
+        leaves the state as it was.
+
+        The controller here has no feedforward: a FlapDrive's feedforward depends on the
+        motor's measured state (the linkage's inertia changes with the angle), so with
+        it the probe measures the gains plus the feedforward's own slope, which is what
+        the loop feels.
+        """
+        problem = fixtures.make_robot_problem_fixture(
+            self.robot, flap_drive_kwargs=dict(feedforward=False)
+        )
+        drives = problem._robot_flap_drives
+        qpos = problem.robot_dynamics.data.qpos.copy()
+        # The motor starts exactly on its reference, so the feedback alone commands
+        # nothing there. The constructor already probed: had it not restored the state,
+        # the last actuator force would be a nudged state's, not zero.
+        npt.assert_array_equal(drives.last_actuator_forces, 0.0)
+        position_gain, rate_gain = drives.motor_loop_gains(0)
+        self.assertAlmostEqual(position_gain / fixtures.POSITION_GAIN, 1.0, places=6)
+        self.assertAlmostEqual(rate_gain / fixtures.RATE_GAIN, 1.0, places=6)
+        npt.assert_array_equal(problem.robot_dynamics.data.qpos, qpos)
+        # The probe's calls set the last actuator force, which the restore puts back.
+        npt.assert_array_equal(drives.last_actuator_forces, 0.0)
+
+    def test_probe_leaves_a_saturations_state(self) -> None:
+        """Test that probing a saturating controller leaves its leaky buckets as they
+        were."""
+        problem = fixtures.make_robot_problem_fixture(
+            self.robot,
+            flap_drive_kwargs=dict(
+                saturating=True,
+                saturation_kwargs=dict(
+                    motor_continuous_torque=1e-6, motor_peak_duration=0.01
+                ),
+            ),
+        )
+        saturation = problem.flap_drives[0].actuator_state_holders[0]
+        before = saturation.save_state()
+        problem._robot_flap_drives.motor_loop_gains(0)
+        self.assertEqual(saturation.save_state(), before)
+
+    def _step_warnings(self, **kwargs: Any) -> tuple[Any, list[str]]:
+        """Builds a problem with the FAAV's stiff gains and returns it and its MuJoCo
+        step warnings."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            problem = fixtures.make_robot_problem_fixture(
+                self.robot,
+                quiet=False,
+                flap_drive_kwargs=dict(saturating=True),
+                **kwargs,
+            )
+        return problem, [
+            str(warning.message)
+            for warning in caught
+            if "keeps flap_drives[0]'s motor loop stable" in str(warning.message)
+        ]
+
+    def test_warns_above_the_limit(self) -> None:
+        """Test that with the FAAV's stiff gains (a rate gain of 0.01 N*m*s/rad on its
+        1.089e-6 kg*m^2 rotor) a 1 ms MuJoCo step warns, and the limit is the loop's
+        (about 0.31 ms)."""
+        problem, messages = self._step_warnings(mujoco_step_s=1e-3)
+        self.assertEqual(len(messages), 1)
+        inertia = robot_description_fixtures.ROTOR_INERTIA
+        self.assertAlmostEqual(
+            problem.mujoco_step_limits_s[0]
+            / _brute_force_rk4_limit_s(inertia, 1.0, 0.01),
+            1.0,
+            places=5,
+        )
+
+    def test_default_step_is_under_the_limit(self) -> None:
+        """Test that the default MuJoCo step (0.25 ms) doesn't warn with the FAAV's
+        stiff gains."""
+        _, messages = self._step_warnings()
+        self.assertEqual(messages, [])
+
+    def test_no_check_with_a_control_period(self) -> None:
+        """Test that with a control period (the controller's force held between updates,
+        so RK4 doesn't integrate the loop's stiffness) there is no limit and no
+        warning."""
+        problem, messages = self._step_warnings(
+            mujoco_step_s=1e-3, control_period_s=1e-3
+        )
+        self.assertEqual(messages, [])
+        self.assertEqual(problem.mujoco_step_limits_s, (math.inf,))
+
+
+class _RecordingProblem(
+    robot_problem_mod.FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem
+):
+    """A FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem that records the
+    robot's center of mass's velocity each time the parent commits a time step's state
+    (the robot then sits at that state), keyed by the time step just solved.
+
+    The class has slots, so the record lives in a module level dict keyed by each
+    instance's id.
+    """
+
+    __slots__ = ()
+
+    def _commit_next_problem(
+        self,
+        next_operating_point: ps.operating_point.OperatingPoint,
+        next_airplane: ps.geometry.airplane.Airplane | None,
+        step: int,
+    ) -> None:
+        _COMMITTED_VELOCITIES.setdefault(id(self), {})[step] = _center_of_mass_velocity(
+            self.robot_dynamics
+        )
+        super()._commit_next_problem(next_operating_point, next_airplane, step)
+
+
+# Each _RecordingProblem's center of mass velocities (in world axes, m/s), by its id and
+# then by the time step just solved.
+_COMMITTED_VELOCITIES: dict[int, dict[int, np.ndarray]] = {}
+
+
+class TestFreeFlightGravity(unittest.TestCase):
+    """This is a class with functions to test that, in a solved free flight run with no
+    aerodynamic or external loads, the robot's center of mass falls at exactly g.
+
+    The parent's one body path adds the weight, mass * g_E, to its loads, while the
+    multibody path's gravity is MuJoCo's, on every body. So a center of mass falling at
+    exactly g, not 2 g or 0, shows that the parent's weight term is never added and
+    MuJoCo's gravity is set, through the whole strongly coupled sub-iteration. The drive
+    keeps flapping, which moves the center of mass relative to the airframe but can't
+    change its velocity, since the drive's forces are internal.
+    """
+
+    velocities: dict[int, np.ndarray]
+    prescribed_num_steps: int
+    num_steps: int
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Solve one free flight run with gravity on and the aerodynamic loads withheld
+        for every time step."""
+        robot = fixtures.load_robot_fixture()
+        cls.prescribed_num_steps = 1
+        free_num_steps = 4
+        cls.num_steps = cls.prescribed_num_steps + free_num_steps
+        problem = fixtures.make_robot_problem_fixture(
+            robot,
+            prescribed_num_steps=cls.prescribed_num_steps,
+            free_num_steps=free_num_steps,
+            g_E_down=9.80665,
+            step_discards=100,
+            problem_class=_RecordingProblem,
+        )
+        ps.free_flight_aeroelastic_unsteady_ring_vortex_lattice_method.FreeFlightAeroelasticUnsteadyRingVortexLatticeMethodSolver(
+            problem
+        ).run(
+            prescribed_wake=True, show_progress=False
+        )
+        cls.velocities = _COMMITTED_VELOCITIES.pop(id(problem))
+
+    def test_every_built_time_step_is_committed(self) -> None:
+        """Test that the parent committed a state after every time step but the last
+        (which builds nothing after it)."""
+        self.assertEqual(sorted(self.velocities), list(range(self.num_steps - 1)))
+
+    def test_center_of_mass_falls_at_g_in_free_flight(self) -> None:
+        """Test that over each free flight time step the center of mass's velocity
+        changes by g times the time step, straight down (world -z), and not sideways."""
+        expected = np.array([0.0, 0.0, -9.80665 * fixtures.DELTA_TIME_S])
+        for step in range(self.prescribed_num_steps, self.num_steps - 1):
+            with self.subTest(step=step):
+                npt.assert_allclose(
+                    self.velocities[step] - self.velocities[step - 1],
+                    expected,
+                    rtol=0.0,
+                    atol=1e-9,
+                )
+
+
+class TestSaturatingMotorHeldBody(unittest.TestCase):
+    """This is a class with functions to test that, with a motor that saturates in a
+    good share of its controller's calls, the held robot still agrees with a
+    FlapDrivenAeroelasticUnsteadyProblem using the same saturating actuator.
+
+    The saturation (the FAAV's motor, at a supply voltage low enough that it can't give
+    the torque the stiff gains ask for at the flapping speed) keeps state across calls:
+    its leaky buckets. The multibody problem runs each time step's seed pass and then
+    restores the robot, so the agreement shows the buckets' state is restored with it
+    and carried by the accepted pass only. It runs at the default MuJoCo step (0.25 ms),
+    under the stiff gains' stability limit (about 0.31 ms).
+    """
+
+    robot_problem: Any
+    flap_problem: Any
+    robot_counts: list[int]
+    flap_counts: list[int]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Solve the robot problem and the FlapDrive problem once, each with its own
+        saturation."""
+        robot = fixtures.load_robot_fixture()
+        held_steps = 2 * 8
+        cls.robot_counts = [0, 0]
+        cls.flap_counts = [0, 0]
+        flap_drive_kwargs: dict[str, Any] = dict(saturating=True, supply_voltage=4.7)
+        cls.robot_problem = fixtures.make_robot_problem_fixture(
+            robot,
+            prescribed_num_steps=held_steps,
+            free_num_steps=1,
+            step_discards=HELD_STEP_DISCARDS,
+            flap_drive_kwargs=dict(flap_drive_kwargs, counts=cls.robot_counts),
+        )
+        cls.flap_problem = fixtures.make_flap_problem_fixture(
+            robot,
+            held_steps + 1,
+            step_discards=HELD_STEP_DISCARDS,
+            flap_drive_kwargs=dict(flap_drive_kwargs, counts=cls.flap_counts),
+        )
+        ps.free_flight_aeroelastic_unsteady_ring_vortex_lattice_method.FreeFlightAeroelasticUnsteadyRingVortexLatticeMethodSolver(
+            cls.robot_problem
+        ).run(
+            prescribed_wake=True, show_progress=False
+        )
+        ps.aeroelastic_unsteady_ring_vortex_lattice_method.AeroelasticUnsteadyRingVortexLatticeMethodSolver(
+            cls.flap_problem
+        ).run(
+            prescribed_wake=True, show_progress=False
+        )
+
+    def test_the_motor_saturates(self) -> None:
+        """Test that the saturation clips a good share of each path's calls, so the
+        comparison exercises it."""
+        for name, counts in (
+            ("robot", self.robot_counts),
+            ("FlapDrive", self.flap_counts),
+        ):
+            with self.subTest(path=name):
+                self.assertGreater(counts[1] / counts[0], 0.1)
+
+    def test_restore_puts_back_the_saturations_state(self) -> None:
+        """Test that _restore_body puts the saturation's leaky buckets back exactly,
+        after a pass that fills them, as the seed pass and every trial need.
+
+        The comparison above can't show this: at its supply voltage the motor is limited
+        by its torque speed line, which keeps no state. Here the motor's continuous
+        torque is tiny, so every call fills its bucket.
+        """
+        problem = fixtures.make_robot_problem_fixture(
+            fixtures.load_robot_fixture(),
+            flap_drive_kwargs=dict(
+                saturating=True,
+                saturation_kwargs=dict(
+                    motor_continuous_torque=1e-6, motor_peak_duration=0.01
+                ),
+            ),
+        )
+        saturation = problem.flap_drives[0].actuator_state_holders[0]
+        before = saturation.save_state()
+        snapshot = problem._save_body()
+        problem._run_pass({}, held=True)
+        # The pass must have changed the buckets, or the restore would show nothing.
+        self.assertNotEqual(saturation.save_state(), before)
+        problem._restore_body(snapshot)
+        self.assertEqual(saturation.save_state(), before)
+
+    def test_flap_angles_and_motor_torques_match(self) -> None:
+        """Test that the flap angles and the motor's torque match while it saturates."""
+        npt.assert_allclose(
+            self.robot_problem.flap_angles_rad[0],
+            self.flap_problem.flap_angles_rad[0],
+            rtol=0.0,
+            atol=np.deg2rad(1e-4),
+        )
+        npt.assert_allclose(
+            self.robot_problem.flap_actuator_forces[0],
+            self.flap_problem.flap_actuator_forces[0],
+            rtol=0.0,
+            atol=2e-5,
+        )
 
 
 if __name__ == "__main__":

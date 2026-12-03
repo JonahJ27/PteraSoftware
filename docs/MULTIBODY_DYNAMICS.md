@@ -13,7 +13,7 @@ Each robot wing exists twice, and they are updated at different rates:
 
 | Quantity | Updated |
 |----------|---------|
-| The wings' inertia, the linkage's inertial reactions, the centrifugal and Coriolis forces, gravity on every body, the rotor's gyroscopic torque | Every RK4 stage (4 per MuJoCo step, so 32 per FAAV time step at 1 ms MuJoCo steps) |
+| The wings' inertia, the linkage's inertial reactions, the centrifugal and Coriolis forces, gravity on every body, the rotor's gyroscopic torque | Every RK4 stage (4 per MuJoCo step, so 120 per FAAV time step at the default 0.25 ms MuJoCo steps) |
 | The wings' aerodynamic loads | Once per time step, then held in each wing body's own axes over the pass |
 | The wing geometry the UVLM sees | Once per time step, at the seed pass's flap angles |
 | The torsional springs' twist | Once per time step, forced by the hinge accelerations the seed pass records |
@@ -74,9 +74,31 @@ In the prescribed phase the airframe is held: its acceleration is zero and its v
 
 ## Integration
 
-Each Ptera Software time step is split into `n_mj` equal MuJoCo steps, the fewest no longer than `mujoco_step_s` (1 ms by default, so 8 for the FAAV's 7.4 ms time step). Each MuJoCo step (`RobotFlapDrives.step`) updates the drives' controllers, at their control rate with a hold, and advances the robot by one step of classical RK4 on the reduced state, in the Runge-Kutta-Munthe-Kaas form for the base's orientation (a rotation vector with the inverse right Jacobian), so it is fourth order. Every linkage is closed exactly at every stage, not only on average.
+Each Ptera Software time step is split into `n_mj` equal MuJoCo steps, the fewest no longer than `mujoco_step_s` (0.25 ms by default, so 30 for the FAAV's 7.4 ms time step). Each MuJoCo step (`RobotFlapDrives.step`) updates the drives' controllers, at their control rate with a hold, and advances the robot by one step of classical RK4 on the reduced state, in the Runge-Kutta-Munthe-Kaas form for the base's orientation (a rotation vector with the inverse right Jacobian), so it is fourth order. Every linkage is closed exactly at every stage, not only on average.
 
 Measured: at 1 ms MuJoCo steps the wing angle is within 7e-8 deg of a 25 microsecond reference; the held mode's impulse matches the robot's momentum change to 2e-7 (relative) at 1 ms and 7e-10 at 250 microseconds; halving the step cuts the error 16 times.
+
+The controller limits the MuJoCo step. RK4 is explicit, so with continuous control the closed loop of the motor and its controller must be stable at the step. The FAAV's powertrain file has a rate gain of 0.01 N\*m\*s/rad on a 1.089e-6 kg\*m^2 rotor, about 9000 1/s, which needs about 0.31 ms or less, which is why the default is 0.25 ms rather than the 1 ms the dynamics alone allow.
+
+The problem checks this at construction, for each drive with continuous control (`mujoco_step_limits_s`):
+
+1. It probes the drive's controller and actuator at the start state (`RobotFlapDrives.motor_loop_gains`): the actuator's force with the motor's angle and then its rate nudged up and down, so the slopes are the loop's position gain `kp` and rate gain `kd`, wherever they live in the user's actuator function. The `FlapDrive`'s `actuator_damping` is added to `kd`. The state is saved before and restored after, so the probe changes nothing (a saturation's buckets included).
+2. It takes the rotor body's inertia as the inertia `I` the motor drives. That is conservative: mid stroke the wings and the linkage add their inertia, reflected through the gear ratio and `dtheta/dphi`, but near the stroke's ends `dtheta/dphi` goes to zero and the motor drives little more than its rotor.
+3. The loop, linearized, is `I e'' = -kp e - kd e'` for the motor's angle error `e`, a first order system with `A = [[0, 1], [-kp / I, -kd / I]]`, whose eigenvalues `lambda` are the loop's modes.
+4. One RK4 step multiplies each mode by `R(h lambda)`, with `R(z) = 1 + z + z^2 / 2 + z^3 / 6 + z^4 / 24` (the Taylor series of `e^z` to fourth order), so the step is stable while `|R(h lambda)| <= 1` for every mode. For each mode the limit is where its ray `h lambda` leaves RK4's stability region: `-2.785` on the negative real axis, so `h < 2.785 / (kd / I)` for an overdamped loop's fast mode, and `|z|` between 2.62 and 2.96 in other directions in the left half plane. It is found by a scan and bisection along each mode's ray, and the smallest limit over the modes is the drive's (`_rk4_stable_step_s`).
+5. If the MuJoCo step is above a drive's limit, the problem warns with the gains, the inertia, and the step to use.
+
+The check is agnostic to the motor's type: it needs only the inertia and the two gains, and the probe measures the gains from the actuator's response whatever law produces them. It assumes the loop's form, second order with the motor a torque source (a `FlapDrive`'s model), so it misses modes outside that form:
+
+- A controller with its own state, such as an integral term (usually a slow mode, which barely moves the limit) or a filter on the measured rate (possibly a fast one, which could).
+- Electrical dynamics, an inductance and a current loop, whose mode is often much faster than the mechanical one. Ptera Software's motor model is a direct torque source, so the simulation has no such mode today.
+- Gains that change after the start state, where they are probed. Clipping to a fixed torque limit makes the loop softer, which is safe, but clipping to the torque speed line adds the line's slope (the back EMF) as damping and makes it stiffer.
+
+A new motor model or controller with its own dynamics would need its modes added to the check.
+
+A loop with a mode that grows on its own (a negative gain) has no step limit, since no step makes it stable: that is a controller design problem. With a control period the check is skipped, since the controller's force is held between updates and RK4 doesn't integrate the loop's stiffness. Above the limit the motor's command oscillates and, with a `MotorSaturationController`, saturates in most calls (measured on the test robot with those gains: 83% of calls saturated and 0.19 deg of flap angle error at 1 ms, 58% and 0.06 deg at 0.5 ms, and none and 9e-8 deg at 0.25 ms and below). A `FlapDrive` on its own doesn't hit this, since `solve_ivp` adapts its step. A control period (`control_period_s`) isn't expected to make a too stiff loop stable either (untested): a held command updated slower than the loop's time constant is unstable too, which the check above doesn't cover.
+
+A saturation's leaky buckets lock at an exact instant, which RK4 only sees at its next evaluation, so a bucket limited run agrees with a `FlapDrive`'s adaptive integration only to about one MuJoCo step's worth of the lock's timing (6.6e-3 deg of flap angle on the test robot at 0.25 ms). A torque speed limit, which keeps no state, agrees to 2e-5 deg.
 
 ## Where the Loads Enter
 

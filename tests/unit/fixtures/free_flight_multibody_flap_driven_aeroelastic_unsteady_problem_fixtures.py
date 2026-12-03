@@ -110,8 +110,61 @@ def start_flap_angle_deg_fixture(robot: robot_description.RobotDescription) -> f
     return float(np.rad2deg(linkage.evaluate_angle(linkage.gear_ratio * np.pi / 2.0)))
 
 
+def faav_saturation_fixture(
+    gear_ratio: float,
+    supply_voltage: float = 16.0,
+    motor_continuous_torque: float = 0.05938494167,
+    motor_peak_duration: float = 0.1,
+) -> ps.motor_saturation.MotorSaturationController:
+    """This method returns the FAAV powertrain's motor saturation (its AT2303 motor),
+    built as the flap examples build it: the torque speed and torque current lines fit
+    to the two measured points divided by the test voltage, and the torque speed line's
+    intercept scaled up to the supply voltage. It is the same as test_robot_flap_drives'
+    saturation.
+
+    :param gear_ratio: The gearbox's ratio.
+    :param supply_voltage: The supply voltage, in volts, which scales the torque speed
+        line's intercept (a lower one makes the motor saturate at a lower speed). The
+        default is 16.0, the FAAV's 4S battery.
+    :param motor_continuous_torque: The motor's continuous torque, in N*m. The default
+        is the FAAV's, 0.05938494167.
+    :param motor_peak_duration: How long the motor can exceed its continuous torque, in
+        seconds. The default is the FAAV's, 0.1.
+    :return faav_saturation_fixture: A new MotorSaturationController, with its own
+        state.
+    """
+    test_voltage = 7.2
+    # The two measured operating points: the speeds (rad/s per volt), the torques (N*m
+    # per volt), and the currents (A per volt).
+    speeds = np.array([5870.0, 4908.0]) / test_voltage / 60.0 * 2.0 * np.pi
+    torques = np.array([0.042, 0.05]) / test_voltage
+    currents = np.array([7.06, 8.2]) / test_voltage
+    speed_torque = np.polyfit(speeds, torques, 1)
+    speed_torque[1] *= supply_voltage
+    faav_saturation_fixture = ps.motor_saturation.MotorSaturationController(
+        speed_torque_coefficients=speed_torque,
+        torque_current_coefficients=np.polyfit(currents, torques, 1),
+        motor_continuous_torque=motor_continuous_torque,
+        motor_peak_duration=motor_peak_duration,
+        esc_peak_current=30.0,
+        esc_continuous_current=15.0,
+        esc_peak_duration=0.1,
+        gearbox_max_torque=20.0,
+        gear_ratio=gear_ratio,
+        esc_max_brake_current=30.0,
+    )
+    return faav_saturation_fixture
+
+
 def make_flap_drive_fixture(
-    robot: robot_description.RobotDescription, duration: float
+    robot: robot_description.RobotDescription,
+    duration: float,
+    frequency_hz: float = FLAP_FREQUENCY_HZ,
+    saturating: bool = False,
+    counts: list[int] | None = None,
+    supply_voltage: float = 16.0,
+    saturation_kwargs: dict[str, float] | None = None,
+    feedforward: bool = True,
 ) -> ps.flap_drive.FlapDrive:
     """This method returns the FlapDrive both problems use: a steady motor reference
     from a quarter turn of the gearbox crank, a tracking controller, and the robot's
@@ -119,6 +172,20 @@ def make_flap_drive_fixture(
 
     :param robot: The RobotDescription.
     :param duration: The reference's length, in seconds.
+    :param frequency_hz: The reference's flap frequency, in hertz. The default is
+        FLAP_FREQUENCY_HZ.
+    :param saturating: Whether the controller has the FAAV's motor saturation (a new
+        one, held by the FlapDrive's actuator state holders) and stiff gains, so the
+        motor saturates. The default is False.
+    :param counts: A list of two ints the actuator adds its calls and its saturated
+        calls to, or None. The default is None.
+    :param supply_voltage: The saturation's supply voltage, in volts. The default is
+        16.0.
+    :param saturation_kwargs: Further keyword arguments for faav_saturation_fixture (its
+        motor's continuous torque and peak duration), or None. The default is None.
+    :param feedforward: Whether the controller adds the FlapDrive's feedforward force
+        (which depends on the motor's state) to its feedback, or is feedback alone (a
+        pure proportional and derivative law). The default is True.
     :return flap_drive_fixture: The FlapDrive.
     """
     drive = robot.drives[0]
@@ -126,19 +193,39 @@ def make_flap_drive_fixture(
     gear_ratio = linkage.gear_ratio
     reference = ps.flap_drive.FlapReference.constant_velocity(
         start_position=gear_ratio * np.pi / 2.0,
-        velocity=gear_ratio * 2.0 * np.pi * FLAP_FREQUENCY_HZ,
+        velocity=gear_ratio * 2.0 * np.pi * frequency_hz,
         duration=duration,
-        period=1.0 / FLAP_FREQUENCY_HZ,
+        period=1.0 / frequency_hz,
     )
+    # The saturation, and the gains: stiff with the saturation (the FAAV's, as
+    # test_robot_flap_drives uses), so the desired torque exceeds what the motor gives.
+    saturation = (
+        faav_saturation_fixture(gear_ratio, supply_voltage, **(saturation_kwargs or {}))
+        if saturating
+        else None
+    )
+    position_gain, rate_gain = (1.0, 0.01) if saturating else (POSITION_GAIN, RATE_GAIN)
 
     def actuator(inputs: ps.flap_drive.FlapDriveInputs) -> float:
         # The feedforward plus feedback on the motor angle and rate (N*m).
-        return float(
-            inputs.feedforward_force
-            + POSITION_GAIN
+        desired = float(
+            (inputs.feedforward_force if feedforward else 0.0)
+            + position_gain
             * (inputs.desired_actuator_position - inputs.actuator_position)
-            + RATE_GAIN * (inputs.desired_actuator_velocity - inputs.actuator_velocity)
+            + rate_gain * (inputs.desired_actuator_velocity - inputs.actuator_velocity)
         )
+        if counts is not None:
+            counts[0] += 1
+        if saturation is None:
+            return desired
+        # Clip the desired torque to what the motor, its controller, and its gearbox can
+        # give at the motor's speed, and count the clipped calls.
+        applied, _ = saturation.clip_torque(
+            desired, inputs.actuator_velocity, inputs.time
+        )
+        if counts is not None:
+            counts[1] += int(abs(applied - desired) > 1e-12)
+        return float(applied)
 
     flap_drive_fixture = ps.flap_drive.FlapDrive(
         [0],
@@ -147,6 +234,7 @@ def make_flap_drive_fixture(
         robot_description_fixtures.ROTOR_INERTIA,
         reference=reference,
         use_position_lookup=False,
+        actuator_state_holders=[saturation] if saturation is not None else [],
         wing_flap_inertia=_robot_flap_drives._wing_flap_inertia(robot, drive),
     )
     return flap_drive_fixture
@@ -261,6 +349,11 @@ def make_robot_problem_fixture(
     ler_shift_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
     quiet: bool = True,
     problem_robot: Any = None,
+    flap_drive_kwargs: dict[str, Any] | None = None,
+    problem_class: (
+        type[robot_problem_mod.FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem]
+        | None
+    ) = None,
     **kwargs: Any,
 ) -> robot_problem_mod.FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem:
     """This method returns a FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem on
@@ -282,6 +375,11 @@ def make_robot_problem_fixture(
         flap axis). The default is True.
     :param problem_robot: The robot argument for the problem, if not robot itself (to
         test the problem's check of it), or None for robot. The default is None.
+    :param flap_drive_kwargs: Keyword arguments for make_flap_drive_fixture (for example
+        saturating), or None. The default is None.
+    :param problem_class: The problem's class (a subclass, for a test that records what
+        the problem does), or None for
+        FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem. The default is None.
     :param kwargs: Keyword arguments for the problem, which replace the defaults (for
         example wing_bodies or mujoco_step_s).
     :return robot_problem_fixture: The problem.
@@ -303,7 +401,11 @@ def make_robot_problem_fixture(
         movement=movement,
         robot=robot if problem_robot is None else problem_robot,
         wing_bodies=[wing_root_body_fixture(robot)],
-        flap_drives=[make_flap_drive_fixture(robot, (num_steps + 2) * DELTA_TIME_S)],
+        flap_drives=[
+            make_flap_drive_fixture(
+                robot, (num_steps + 2) * DELTA_TIME_S, **(flap_drive_kwargs or {})
+            )
+        ],
         wing_density=WING_DENSITY,
         spring_constant_rad=SPRING_CONSTANT,
         damping_constant_rad=DAMPING_CONSTANT,
@@ -311,14 +413,14 @@ def make_robot_problem_fixture(
         step_discards=step_discards,
     )
     arguments.update(kwargs)
+    if problem_class is None:
+        problem_class = (
+            robot_problem_mod.FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem
+        )
     with warnings.catch_warnings():
         if quiet:
             warnings.simplefilter("ignore")
-        robot_problem_fixture = (
-            robot_problem_mod.FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
-                **arguments
-            )
-        )
+        robot_problem_fixture = problem_class(**arguments)
     return robot_problem_fixture
 
 
@@ -326,6 +428,7 @@ def make_flap_problem_fixture(
     robot: robot_description.RobotDescription,
     num_steps: int,
     step_discards: int = 5,
+    flap_drive_kwargs: dict[str, Any] | None = None,
 ) -> ps.flap_driven_aeroelastic_unsteady_problem.FlapDrivenAeroelasticUnsteadyProblem:
     """This method returns a FlapDrivenAeroelasticUnsteadyProblem with the same Wing,
     OperatingPoint, FlapDrive, and springs as the robot problem, on a fixed body and
@@ -335,6 +438,8 @@ def make_flap_problem_fixture(
     :param num_steps: The time steps.
     :param step_discards: The time steps whose fluid torque is withheld. The default is
         5.
+    :param flap_drive_kwargs: Keyword arguments for make_flap_drive_fixture (for example
+        saturating), or None. The default is None.
     :return flap_problem_fixture: The problem.
     """
     movement = ps.movements.aeroelastic_movement.AeroelasticMovement(
@@ -347,7 +452,11 @@ def make_flap_problem_fixture(
     )
     flap_problem_fixture = ps.flap_driven_aeroelastic_unsteady_problem.FlapDrivenAeroelasticUnsteadyProblem(
         movement=movement,
-        flap_drives=[make_flap_drive_fixture(robot, (num_steps + 2) * DELTA_TIME_S)],
+        flap_drives=[
+            make_flap_drive_fixture(
+                robot, (num_steps + 2) * DELTA_TIME_S, **(flap_drive_kwargs or {})
+            )
+        ],
         wing_density=WING_DENSITY,
         spring_constant_rad=SPRING_CONSTANT,
         damping_constant_rad=DAMPING_CONSTANT,

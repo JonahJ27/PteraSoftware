@@ -49,8 +49,10 @@ if TYPE_CHECKING:
 
 # The default longest MuJoCo step, in seconds. Each Ptera Software time step is split
 # into the fewest equal MuJoCo steps no longer than it. Stage 1 of the robot model plan
-# measured RK4 at 1 ms within 7e-8 deg of a 25 us reference on the FAAV.
-_DEFAULT_MUJOCO_STEP_S = 1e-3
+# measured RK4 at 1 ms within 7e-8 deg of a 25 us reference on the FAAV, but the FAAV's
+# controller gains (a rate gain of 0.01 N*m*s/rad on a 1.089e-6 kg*m^2 rotor) make its
+# motor loop too stiff for RK4 above about 0.3 ms, so the default is 0.25 ms.
+_DEFAULT_MUJOCO_STEP_S = 2.5e-4
 
 
 class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
@@ -127,6 +129,7 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
         "_geometry_crank_angles_rad",
         "seed_crank_angle_differences_rad",
         "_pose_data",
+        "_mujoco_step_limits_s",
     )
 
     def __init__(
@@ -185,8 +188,9 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
         :param approximations: See FreeFlightFlapDrivenAeroelasticUnsteadyProblem. The
             default is None.
         :param mujoco_step_s: The longest MuJoCo step, in seconds: each time step is
-            split into the fewest equal MuJoCo steps no longer than it. The default is
-            1e-3.
+            split into the fewest equal MuJoCo steps no longer than it. It must be under
+            each drive's stability limit (mujoco_step_limits_s), or the run warns. The
+            default is 2.5e-4.
         :param control_period_s: The controllers' period, in seconds, or None for
             continuous control (see RobotFlapDrives). The default is None.
         :return: None
@@ -301,6 +305,42 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
             [initial_operating_point] * len(robot.drives)
         )
         robot_flap_drives.start(0.0, base_qpos, base_qvel)
+
+        # Each drive's stability limit on the MuJoCo step, with continuous control (a
+        # control period holds the controller's force between updates, so RK4 doesn't
+        # integrate the loop's stiffness, and this check doesn't apply). Probe the
+        # controller's gains at the start state, take the rotor body's inertia as the
+        # inertia the motor drives (conservative: through the stroke the wings and the
+        # linkage add their reflected inertia, but near the stroke's ends, where
+        # dtheta/dphi goes to zero, the motor drives little more than its rotor), and
+        # find the longest step RK4 keeps the linearized loop stable at.
+        step_s = self.delta_time / self._mujoco_steps_per_time_step
+        limits_s = []
+        for position, (flap_drive, drive) in enumerate(
+            zip(self.flap_drives, robot.drives)
+        ):
+            if control_period_s is not None:
+                limits_s.append(math.inf)
+                continue
+            position_gain, rate_gain = robot_flap_drives.motor_loop_gains(position)
+            motor_inertia = _robot_flap_drives._rotor_inertia(robot, drive)
+            if motor_inertia <= 0.0:
+                # Without a rotor body, the FlapDrive's own actuator inertia.
+                motor_inertia = flap_drive.actuator_inertia
+            limit_s = _rk4_stable_step_s(motor_inertia, position_gain, rate_gain)
+            limits_s.append(limit_s)
+            if step_s > limit_s:
+                warnings.warn(
+                    f"The MuJoCo step ({step_s * 1e3:.4g} ms) is above the longest "
+                    f"step at which RK4 keeps flap_drives[{position}]'s motor loop "
+                    f"stable ({limit_s * 1e3:.4g} ms: a position gain of "
+                    f"{position_gain:.4g} N*m/rad and a rate gain of {rate_gain:.4g} "
+                    f"N*m*s/rad on {motor_inertia:.4g} kg*m^2), so the motor's command "
+                    "would oscillate and the run would be wrong. Set mujoco_step_s "
+                    f"below {limit_s:.3g} s.",
+                    stacklevel=2,
+                )
+        self._mujoco_step_limits_s = tuple(limits_s)
         # The crank angles each time step's geometry is built at: the start's for the
         # first time step.
         self._geometry_crank_angles_rad: list[np.ndarray] = [
@@ -324,6 +364,13 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
     @property
     def mujoco_steps_per_time_step(self) -> int:
         return self._mujoco_steps_per_time_step
+
+    @property
+    def mujoco_step_limits_s(self) -> tuple[float, ...]:
+        """Each drive's longest MuJoCo step (s) at which RK4 keeps its motor loop
+        stable, from its controller's gains probed at the start (infinite with a control
+        period, or for a loop no step limits)."""
+        return self._mujoco_step_limits_s
 
     @property
     def robot_dynamics(self) -> _robot_dynamics.RobotDynamics:
@@ -721,6 +768,98 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
         held = step < self._free_flight_movement.prescribed_num_steps
         self._run_pass(wrenches, held)
         return self._body_state()
+
+
+def _rk4_stable_step_s(
+    motor_inertia: float, position_gain: float, rate_gain: float
+) -> float:
+    """Returns the longest step at which classical RK4 keeps a drive's linearized motor
+    loop stable, in seconds.
+
+    It exists because RobotDynamics' RK4 is explicit, so a stiff motor loop (a large
+    rate gain on a small rotor) makes it blow up above some step, and the problem warns
+    before a run when its MuJoCo step is above this limit.
+
+    The loop, linearized: the motor's angle error e obeys I e'' = -kp e - kd e', with I
+    the inertia the motor drives, kp the position gain, and kd the rate gain. As a first
+    order system x' = A x with x = (e, e'), A = [[0, 1], [-kp / I, -kd / I]], whose
+    eigenvalues lambda are the loop's modes. One RK4 step multiplies each mode by R(h
+    lambda), R(z) = 1 + z + z^2 / 2 + z^3 / 6 + z^4 / 24 (RK4's stability function, the
+    Taylor series of e^z to fourth order), so the step is stable while |R(h lambda)| <=
+    1 for every mode. For each mode, the limit is where the ray h lambda (h growing from
+    zero) leaves RK4's stability region: z = -2.785 on the negative real axis (an
+    overdamped loop's fast mode, so h < 2.785 / (kd / I) for kd^2 >> 4 I kp), and |z|
+    between 2.62 and 2.96 along other directions in the left half plane. The function finds
+    that crossing on each mode's ray by a scan, then bisection, and returns the smallest
+    limit over the modes.
+
+    It is agnostic to the motor's type: it takes only the inertia and the two gains,
+    whatever produced them. It assumes the loop's form, second order with the motor a
+    torque source, which is a FlapDrive's model, so it misses any mode outside that
+    form: a controller with its own state (an integral term, or a filter on the measured
+    rate), or electrical dynamics (an inductance and a current loop), which Ptera
+    Software's motor model doesn't have today. The gains are probed at one state, so a
+    saturation that changes them later isn't seen: clipping to a fixed limit softens the
+    loop, but clipping to the torque speed line adds its slope as damping and stiffens
+    it.
+
+    :param motor_inertia: The inertia the motor drives, at the motor (kg*m^2).
+    :param position_gain: The loop's position gain (N*m/rad at the motor).
+    :param rate_gain: The loop's rate gain (N*m*s/rad at the motor).
+    :return: The longest stable step (s), or infinity if no step limits it (no inertia,
+        no gains, or a loop that is unstable whatever the step, which a smaller step
+        can't fix).
+    """
+    if motor_inertia <= 0.0:
+        return math.inf
+    # The loop's modes: the eigenvalues of A (1/s, possibly complex).
+    A = np.array(
+        [[0.0, 1.0], [-position_gain / motor_inertia, -rate_gain / motor_inertia]]
+    )
+    modes = np.linalg.eigvals(A)
+    # A mode growing on its own (a negative gain) is unstable in continuous time, so no
+    # step makes the integration stable. That is a controller design problem, not a step
+    # problem.
+    if np.any(modes.real > 0.0):
+        return math.inf
+
+    def amplification(z: complex) -> float:
+        # |R(z)|, the factor one RK4 step multiplies a mode e^(lambda t) by, z = h
+        # lambda.
+        return float(abs(1.0 + z + z**2 / 2.0 + z**3 / 6.0 + z**4 / 24.0))
+
+    limit_s = math.inf
+    for mode in modes:
+        size = abs(mode)
+        if size == 0.0:
+            # A mode at zero (no gains) never grows: R(0) is 1 for any step.
+            continue
+        direction = mode / size
+        # Along this mode's ray, z = s * direction, where s = h * |lambda| is the step
+        # measured in units of the mode's time constant. RK4's stability region meets
+        # each ray in the left half plane between |z| = 2.62 (at 123 deg) and 2.96 (at
+        # 98 deg), and at 2.785 on the negative real axis, so the ray is stable from s =
+        # 0 to its crossing, which a scan out to s = 4 always finds. Scan in steps of
+        # scan_step for the first unstable s.
+        scan_step = 1e-3
+        scan = np.arange(1, 4001) * scan_step
+        unstable = [s for s in scan if amplification(s * direction) > 1.0 + 1e-12]
+        if not unstable:
+            continue
+        # Bracket the crossing: the first unstable scan point, and the scan point before
+        # it, which was stable (s = 0 is always stable, since R(0) is 1). Then bisect
+        # the bracket down to round off, keeping low stable and high unstable.
+        high = unstable[0]
+        low = high - scan_step
+        for _ in range(60):
+            middle = 0.5 * (low + high)
+            if amplification(middle * direction) > 1.0 + 1e-12:
+                high = middle
+            else:
+                low = middle
+        # The step that puts this mode on the boundary: h = s / |lambda|.
+        limit_s = min(limit_s, low / size)
+    return limit_s
 
 
 def _robot_mass_properties(
