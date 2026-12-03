@@ -3946,6 +3946,63 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
 
         return self._mujoco_model.get_state()
 
+    # --- The body hooks the strongly coupled sub-iteration calls ---
+    # They exist so a subclass with another body model (the multibody robot model,
+    # FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem) reuses the sub-iteration
+    # unchanged. Here each is the call the sub-iteration made directly before they
+    # existed, so this class's results are unchanged.
+    def _save_body(self) -> object:
+        """Returns the body model's state, for _restore_body.
+
+        :return: The MuJoCoModel's saved state.
+        """
+        return self._mujoco_model.save_state()
+
+    def _restore_body(self, snapshot: object) -> None:
+        """Puts back a state _save_body returned.
+
+        :param snapshot: The state _save_body returned.
+        :return: None
+        """
+        self._mujoco_model.restore_state(cast(np.ndarray, snapshot))
+
+    def _body_state(self) -> _mujoco_model.MuJoCoState:
+        """Returns the body's current state, as MuJoCoModel.get_state gives it.
+
+        :return: The state.
+        """
+        return self._mujoco_model.get_state()
+
+    def _advance_body_under_loads(
+        self,
+        operating_point: operating_point_mod.OperatingPoint,
+        airplane: geometry.airplane.Airplane | None,
+        step: int,
+        loads: _loads_arrays.StepLoads | None = None,
+        airplane_step: int | None = None,
+    ) -> _mujoco_model.MuJoCoState:
+        """Advances the body over one time step under the loads at an operating point,
+        and returns its new state.
+
+        :param operating_point: See _assemble_interval_loads.
+        :param airplane: See _assemble_interval_loads.
+        :param step: See _assemble_interval_loads.
+        :param loads: See _assemble_interval_loads. The default is None.
+        :param airplane_step: The time step whose geometry the loads were found on (the
+            current one for the sub-iteration's seed and the prescribed phase, the next
+            one for its trials). See _assemble_interval_loads. The default is None.
+        :return: The body's state after the step, as MuJoCoModel.get_state gives it.
+        """
+        return self._advance_body(
+            self._assemble_interval_loads(
+                operating_point,
+                airplane,
+                step,
+                loads=loads,
+                airplane_step=airplane_step,
+            )
+        )
+
     def _operating_point_from_state(
         self,
         state: _mujoco_model.MuJoCoState,
@@ -4246,8 +4303,8 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         # the official SteadyProblem committed once the solve accepts. Its
         # OperatingPoint is a placeholder. The trial OperatingPoint is supplied to each
         # trial.
-        snapshot = self._mujoco_model.save_state()
-        snapshot_x = self._state_to_vector(self._mujoco_model.get_state())
+        snapshot = self._save_body()
+        snapshot_x = self._state_to_vector(self._body_state())
         # Changed for the arrays rewrite (step 7): the array path's trials mesh the next
         # time step's recorded step parameters, so it builds no transient SteadyProblem
         # and copies no Airplane (and next_airplane is None).
@@ -4262,14 +4319,15 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
 
         # Seed the iteration with the loose step, S(x_n, l_n), evaluated from the
         # snapshot.
-        snapshot_interval_loads = self._assemble_interval_loads(
-            current_operating_point,
-            current_airplane,
-            step,
-            loads=solver._current_step_loads if solver.use_arrays else None,
-            airplane_step=step,
+        trial_x = self._state_to_vector(
+            self._advance_body_under_loads(
+                current_operating_point,
+                current_airplane,
+                step,
+                loads=solver._current_step_loads if solver.use_arrays else None,
+                airplane_step=step,
+            )
         )
-        trial_x = self._state_to_vector(self._advance_body(snapshot_interval_loads))
 
         # Changed for speed (opt in): the first update's relaxation factor used to
         # always be _SUBITERATION_INITIAL_RELAXATION_FACTOR (the commented out line
@@ -4298,17 +4356,17 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
             trial_airplane = solver.evaluate_trial_aero_loads(
                 trial_operating_point, step
             )
-            interval_loads = self._assemble_interval_loads(
-                trial_operating_point,
-                trial_airplane,
-                step,
-                loads=solver._current_step_loads if solver.use_arrays else None,
-                airplane_step=step + 1,
-            )
-
             # Integrate the body from the snapshot under the trial load.
-            self._mujoco_model.restore_state(snapshot)
-            propagated_x = self._state_to_vector(self._advance_body(interval_loads))
+            self._restore_body(snapshot)
+            propagated_x = self._state_to_vector(
+                self._advance_body_under_loads(
+                    trial_operating_point,
+                    trial_airplane,
+                    step,
+                    loads=solver._current_step_loads if solver.use_arrays else None,
+                    airplane_step=step + 1,
+                )
+            )
 
             residual = propagated_x - trial_x
             increment = trial_x - snapshot_x
@@ -4398,7 +4456,7 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         # the next step's state. Commit its OperatingPoint, then restore the solver's
         # current-step state for the official wake build in the inherited run loop.
         accepted_operating_point = self._operating_point_from_state(
-            self._mujoco_model.get_state(), current_operating_point
+            self._body_state(), current_operating_point
         )
         self._commit_next_problem(accepted_operating_point, next_airplane, step)
         solver.restore_substep(step)
@@ -4491,14 +4549,13 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
                 # Prescribed phase: The loads are withheld, so the body coasts at its
                 # trimmed condition while the wake develops. Advance once and commit the
                 # next step's SteadyProblem from the new state.
-                interval_loads_E = self._assemble_interval_loads(
+                new_state = self._advance_body_under_loads(
                     current_operating_point,
                     current_airplane,
                     step,
                     loads=solver._current_step_loads if solver.use_arrays else None,
                     airplane_step=step,
                 )
-                new_state = self._advance_body(interval_loads_E)
                 next_operating_point = self._operating_point_from_state(
                     new_state, current_operating_point
                 )

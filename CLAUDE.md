@@ -56,6 +56,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `FLAP_DRIVE.md`: The flap drive feature: the actuator, transmission, and controller that flap a `Wing`, and how they couple to the aeroelastic UVLM at each time step
     - `FLAP_DRIVE_TODO.md`: The flap drive feature's known issues, compromises, and planned reworks
     - `MUJOCO_CONVENTIONS.md`: Definitive interpretation of MuJoCo state variables and their mapping to Ptera Software's axes, points, frames, and transformations
+    - `MULTIBODY_DYNAMICS.md`: How the multibody free flight problem moves a robot's MuJoCo model and couples it to the UVLM: the reduced equations of motion, where each load enters, what the motor and the airframe feel, how often each part is updated, and what option S will change. **UPDATE IT AS OPTION S IS BUILT**
     - `RUNNING_TESTS_AND_TYPE_CHECKS.md`: Instructions for running tests and type checks **READ BEFORE RUNNING TESTS OR TYPE CHECKS LOCALLY**
     - `STRONG_COUPLING.md`: Mathematical framework for the strongly coupled free-flight UVLM-MuJoCo solver: the fixed-point sub-iteration, Aitken relaxation, the weighting matrix, and the convergence tolerances
     - `TYPE_HINT_AND_DOCSTRING_STYLE.md`: Guidelines for type hinting and docstring formatting: **READ BEFORE CONTRIBUTING ANY CODE OR WRITING ANY DOCSTRINGS**
@@ -125,6 +126,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `flap_driven_aeroelastic_unsteady_problem.py`: `FlapDrivenAeroelasticUnsteadyProblem` class
     - `free_flight_aeroelastic_unsteady_ring_vortex_lattice_method.py`: Free flight aeroelastic UVLM solver subclass
     - `free_flight_flap_driven_aeroelastic_unsteady_problem.py`: `FreeFlightFlapDrivenAeroelasticUnsteadyProblem` class
+    - `free_flight_multibody_flap_driven_aeroelastic_unsteady_problem.py`: `FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem` class, which flies a `RobotDescription`'s multibody MuJoCo model in free flight (beta: the flap angles fixed across each time step's sub-iteration, from a seed pass)
     - `free_flight_unsteady_ring_vortex_lattice_method.py`: Free flight UVLM solver subclass with six-DOF MuJoCo coupling
     - `motor_saturation.py`: `MotorSaturationController` class, which limits the torque a motor, its controller, and its gearbox can apply
     - `operating_point.py`: `OperatingPoint` class

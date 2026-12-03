@@ -26,6 +26,7 @@ This document describes the consistent pattern of immutability and lazy caching 
 - `RobotDynamics`
 - `RobotFlapDrives`
 - `RobotWorld`
+- `FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem`
 
 The `Core*` classes live in `pterasoftware/_core.py` and own the shared slots and properties. The public classes extend their core parents, sometimes adding additional slots and sometimes inheriting everything with an empty `__slots__`. See each class section below for details on which attributes are defined at which level.
 
@@ -894,6 +895,18 @@ These read-only properties expose the named force components defined in [Axes, P
 ## `RobotWorld` Class (`_robot_world.py`)
 
 `RobotWorld` is a private class that maps a `RobotDescription`'s state between Earth axes and MuJoCo's world axes during a run (x north, y west, z up). It is fully immutable: `robot` is set in `__init__` and exposed by a read-only property, the rotation from the first `Airplane`'s body axes to the base body's axes and CgP1's place on the base body are measured once in `__init__` and held in private slots as read-only arrays, and `R_pas_E_to_world` is a read-only module constant. Its methods (`base_state`, `earth_state`, `gravity_world`, `gps_readings_E`, and `imu_R_pas_sensor_to_E`) are pure functions of their arguments; only `set_gravity` changes anything, and that is the model it is given.
+
+---
+
+## `FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem` Class (`free_flight_multibody_flap_driven_aeroelastic_unsteady_problem.py`)
+
+`FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem` extends `FreeFlightFlapDrivenAeroelasticUnsteadyProblem`, inheriting its slots and properties, and replaces its one rigid body with a `RobotDescription`'s multibody model (see [MuJoCo Conventions](MUJOCO_CONVENTIONS.md)). It adds these slots:
+
+- Immutable, exposed by read-only properties: `robot` (the `RobotDescription`), `wing_bodies` (a tuple, one robot body name or `None` per `Wing` of the first `Airplane`), and `mujoco_steps_per_time_step`. `robot_dynamics` is a read-only property with no backing slot that returns the `RobotDynamics` its `RobotFlapDrives` steps, whose `MjData` every pass mutates, as `MuJoCoModel`'s is.
+- Private working state, set in `__init__`: the `RobotWorld` (immutable), the `RobotLoads`, the `RobotFlapDrives` (mutated by every pass and saved and restored by the sub-iteration's trials through `_save_body` and `_restore_body`), and a scratch `MjData` for posing the robot at a time step's flap angles.
+- Mutable, populated by the solver: the private list of the crank angles each time step's geometry was built at, which gains one entry per time step, and the public `seed_crank_angle_differences_rad`, one list per drive, which gains one entry per time step after the first.
+
+The flap histories it inherits are filled from the robot, and `flap_transmission_torques` holds NaN, including its first entry.
 
 ---
 

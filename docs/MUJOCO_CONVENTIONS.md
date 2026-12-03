@@ -151,7 +151,7 @@ Verification: a tetrahedron authored with known vertices and posed with `pos="1 
 
 ## The Robot Model (`RobotDescription`)
 
-`RobotDescription` (`pterasoftware/robot_description.py`) loads a robot's multibody MuJoCo model from its CAD export (an MJCF file) and Ptera Software's overlay (`robots/<robot>/<robot>_mujoco_overlay.json`). Its module docstring gives the overlay's format. Free flight doesn't use this model yet: coupling it to the solver is stage 3 of the robot model plan, and until then `MuJoCoModel` is the one place free flight touches MuJoCo.
+`RobotDescription` (`pterasoftware/robot_description.py`) loads a robot's multibody MuJoCo model from its CAD export (an MJCF file) and Ptera Software's overlay (`robots/<robot>/<robot>_mujoco_overlay.json`). Its module docstring gives the overlay's format. Free flight uses it through `FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem` (beta, below). The other free flight problems still use `MuJoCoModel`, one rigid body.
 
 ### The CAD Axes and the Reference Pose
 
@@ -244,6 +244,46 @@ and the world origin is the Earth origin. `RobotWorld` (`pterasoftware/_robot_wo
 - The state: a run gives the first `Airplane`'s state as Ptera Software keeps it: CgP1's position (`cgP1_E_Eo`), the passive rotation from body axes to Earth axes (`R_pas_BP1_to_E`), CgP1's velocity (`velocity_E__E`), and the body axes' angular velocity (`omegasRad_BP1__E`, in radians per second). `base_state` turns them into the base's free joint `qpos` and `qvel` for `RobotDynamics.set_state`, and `earth_state` turns them back.
 - The free joint is the datum's: MuJoCo's free joint is on the base body, so its quaternion is the base body's orientation (its matrix is the base's `xmat`), its position and linear velocity are the base body's origin's, and its angular velocity is in the base body's own axes. With a datum block, the loader makes the base body's own frame the datum's, so these are the datum's origin and the robot's body axes, whatever frame the CAD drew the base part in (the FAAV's carbon frame's own axes are the datum's turned -90 deg about z: its x points left and its y forward). The datum's origin isn't CgP1, so `RobotWorld` moves the position by CgP1's fixed offset, and the linear velocity by the angular velocity crossed with it. The rotation and the offset are measured once, at the reference pose, where the world axes are the body axes (`body_axes_on_base`, which `RobotLoads` uses too): with a datum block the rotation is the identity, and without one it is whatever the base body's own frame is, so the code is right either way.
 - The reference pose isn't a run's: at `RobotDescription`'s reference pose the world axes are the robot's FRD body axes, so a `RobotDynamics` left at its default state is upside down in the z up world. A run sets its state through `base_state`; level and facing north, the robot is upright, with its body z axis (down) along world -z.
+
+### Multibody Free Flight (`FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem`)
+
+`FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem` (`pterasoftware/free_flight_multibody_flap_driven_aeroelastic_unsteady_problem.py`, beta) flies a `RobotDescription` with the free flight aeroelastic solver. It is a subclass of `FreeFlightFlapDrivenAeroelasticUnsteadyProblem` whose rigid body is the robot's multibody model, not `MuJoCoModel`'s one body. The airframe, each drive's rotor, linkage, and wings move in one `RobotDynamics` integration with every linkage exact, the drives' controllers run against it (`RobotFlapDrives`), each `Wing`'s loads act on its own body (`RobotLoads`), and the state crosses between Earth axes and the z up world in `RobotWorld`. So the airframe feels what one rigid body leaves out: the motors' reaction torques, the rotors' gyroscopic torques, the wings' inertial loads, the moving mass distribution, and each wing's own weight. It is option L of the robot model plan: each time step's flap angles are fixed across its sub-iteration's trials. [Multibody Dynamics](MULTIBODY_DYNAMICS.md) describes its equations of motion, where each load enters, and how often each part is updated.
+
+What it takes:
+
+- `robot`: the `RobotDescription`. The problem's mass and inertia come from it (the whole robot's mass, and its inertia about CgP1 in body axes with every drive's wings level), so it takes no `mass`, `I_BP1_CgP1`, `integrator`, `extra_xml`, or `mujoco_assets`. The `Airplane`'s weight must still equal the mass times the magnitude of `g_E`.
+- `wing_bodies`: one entry per `Wing` of the first `Airplane`, in order: the robot body that carries its loads (a drive's wing's root body, as `RobotDrive.wing_root_bodies` gives it), or `None` for the base body (a `Wing` no drive flaps, such as a tail surface). Each `FlapDrive`'s `Wing`s must be on its own drive's wing root bodies.
+- `flap_drives`: one `FlapDrive` per robot drive, in the robot's drive order.
+- `mujoco_step_s`: the longest MuJoCo step (1 ms by default). Each time step is split into the fewest equal MuJoCo steps no longer than it (`mujoco_steps_per_time_step`, 8 for the FAAV's 7.4 ms time step).
+- `control_period_s`: the controllers' period, or `None` for continuous control (see `RobotFlapDrives`).
+
+The robot starts at the initial `OperatingPoint`'s state, through `RobotWorld.base_state`, with each drive's motor at its `FlapDrive`'s initial state. MuJoCo's gravity is the `OperatingPoint`'s `g_E`, set through `RobotWorld.set_gravity`, so it acts on every body.
+
+One time step: the solver solves time step s, then calls `initialize_next_problem`, which does three things in order.
+
+1. The seed pass, in place of the `FlapDrive`s' own integration. From the robot's state at s, one pass of MuJoCo steps over the interval with step s's loads held. Its crank angles at s + 1 set each drive's `Wing`s' flap angles there, its hinge accelerations over the interval force the torsional springs, and each flap history gets one entry. The robot is then put back to its state at s.
+2. The torsional springs and the next `Airplane`, built at the seed pass's flap angles, as in the parent.
+3. The body. In the prescribed phase, one pass with the airframe held (its acceleration zero, so it coasts, while the wings still feel the fluid). In the free flight phase, the parent's strongly coupled sub-iteration: each trial restores the robot and its controllers' state and runs the full pass (the airframe and the drives) under the trial's loads. The accepted pass is the robot's state at s + 1, crank angles included.
+
+`FreeFlightAeroelasticUnsteadyProblem` reaches the body only through four hooks, `_save_body`, `_restore_body`, `_body_state` (the state as `MuJoCoModel.get_state` gives it), and `_advance_body_under_loads`, which its own class implements with `MuJoCoModel` and this class with the robot. Each trial restores the body before it assembles its loads.
+
+The loads:
+
+- Each `Wing`'s force and moment go to its body in `wing_bodies`, moved to the body's center of mass and turned into its axes (`RobotLoads.body_wrenches`), and are held in the body's axes over the pass. They are found with the robot posed at the crank angles the loads' time step's geometry was built at, not at the robot's current pose. A wrong pose turns each wing's wrench about its hinge, which leaves the hinge's torque unchanged but moves the reactions on the airframe.
+- `Wing`s with no body (`None`) and `external_loads_fn`'s loads go to the base body.
+- For the first `step_discards` time steps the aerodynamic loads are withheld, as the parent withholds the fluid torque from its `FlapDrive`s.
+
+What it records:
+
+- `seed_crank_angle_differences_rad`: per drive, for each time step after the first, the accepted pass's crank angle minus the seed pass's, which built the geometry. The two differ because the trials change the airframe's motion. It is exactly zero while the airframe is held, since both passes then run the same loads from the same state. Strongly coupling the flap (option S, the plan's stage 4) puts the crank's state in the trials and removes it.
+- The flap histories, from `RobotFlapDrives`' samples. `flap_transmission_torques` holds NaN from the start: the robot has no single transmission torque, since its linkage's loads are inside MuJoCo.
+
+Placing the `Airplane` on the robot:
+
+- Each `Wing` on a drive's wing must sit on the robot's wing at the first time step. `RobotLoads.check_wing_geometry` checks it there and warns over 1 mm or 0.5 deg.
+- A symmetric or mirror only `Wing`'s plane of symmetry must be the robot's centerline (midway between the two wings' root frames), not a plane through CgP1. A robot whose masses aren't symmetric has CgP1 off its centerline: the FAAV's is 3.84 mm right of it, so a plane through CgP1 puts the mirrored left `Wing` 7.68 mm off the robot's left wing. The same holds for the tail's plane.
+
+Validated: with the airframe held, gravity off, and a nearly massless linkage, it agrees with `FlapDrivenAeroelasticUnsteadyProblem`, a `FlapDrive` on a fixed body, to 4e-9 deg of flap angle and 1e-11 N\*m of motor torque. The sensor histories, saving and loading, and rendering the robot's bodies are later pieces of the plan.
 
 ## Common Pitfalls
 
