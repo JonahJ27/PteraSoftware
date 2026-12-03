@@ -54,7 +54,7 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from . import _transformations, geometry
+from . import _robot_world, _transformations, geometry
 from . import robot_description as robot_description_mod
 
 # The passive rotation from the first Airplane's geometry axes to its body axes: x (aft
@@ -212,19 +212,8 @@ class RobotLoads:
 
         # The first Airplane's body axes in the base body's axes, and CgP1's place on
         # the base body, both from the reference pose, where the body axes are the world
-        # axes (FRD) and CgP1 is RobotDescription's.
-        data = mujoco.MjData(model)
-        mujoco.mj_kinematics(model, data)
-        R_pas_base_to_world_reference = data.xmat[base_id].reshape(3, 3).copy()
-        baseOrigin_world_worldOrigin = data.xpos[base_id].copy()
-        # The body axes are the world axes at the reference pose, so the passive
-        # rotation from them to the base's axes is the base's world to base rotation
-        # there (the transpose of its xmat).
-        R_pas_BP1_to_base = R_pas_base_to_world_reference.T
-        # CgP1 relative to the base body's origin, in the base body's axes.
-        cgP1_base_baseOrigin = R_pas_base_to_world_reference.T @ (
-            robot.cgP1_world_worldOrigin - baseOrigin_world_worldOrigin
-        )
+        # axes (FRD) and CgP1 is RobotDescription's (shared with RobotWorld).
+        R_pas_BP1_to_base, cgP1_base_baseOrigin = _robot_world.body_axes_on_base(robot)
 
         self._robot = robot
         self._wing_bodies = tuple(wing_bodies)

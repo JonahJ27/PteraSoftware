@@ -137,8 +137,11 @@ its free joint starts from) so that, at the reference pose, the datum's origin i
 MuJoCo's world origin and its axes are the world axes. Every world quantity is then
 measured from the datum, and where the CAD tool puts its own origin, or how it turns the
 assembly, no longer matters. The datum's axes must then be FRD, since they become the
-axes the "cad_axes" entry describes. Without the block, the robot stays where the CAD
-puts it.
+axes the "cad_axes" entry describes. The loader also makes the datum the base body's own
+frame (moving everything attached to the base body into a frame that keeps its place),
+so the free joint's state is the datum's: its position is the datum's origin, and its
+orientation and angular velocity are the datum's axes', the robot's body axes. Without
+the block, the robot stays where the CAD puts it, and the base body keeps its own frame.
 
 The datum block's optional "mesh_extents_m" checks that the datum's body is the part it
 should be, placed as it should be: the lowest and highest coordinates of the body's mesh
@@ -1683,12 +1686,17 @@ def _add_datum(
 
 def _move_world_to_datum(spec: mujoco.MjSpec, base_body: str, datum_body: str) -> None:
     """Moves the robot so that, at the reference pose, the datum's origin is MuJoCo's
-    world origin and its axes are the world axes.
+    world origin and its axes are the world axes, and makes the datum the base body's
+    own frame.
 
     It exists because the CAD tool's own origin and the way it turns the assembly are
     arbitrary, and every world quantity the loader reads (CgP1, the linkage's points,
     the sensors' places) is measured from them. Moving the base body, which carries the
-    whole robot, makes every such quantity measured from the datum part instead.
+    whole robot, makes every such quantity measured from the datum part instead. The
+    base body's own frame is also wherever the CAD drew the base part, and the free
+    joint's state is in it, so it is replaced by the datum's: the free joint's position
+    is then the datum's origin, and its orientation and angular velocity are the datum's
+    axes', which are the robot's body axes.
 
     :param spec: The model specification, with the datum's site added, changed in place.
     :param base_body: The base body, which has the free joint, so its pose is the
@@ -1696,6 +1704,22 @@ def _move_world_to_datum(spec: mujoco.MjSpec, base_body: str, datum_body: str) -
     :param datum_body: The datum's body.
     :return: None
     """
+    # An equality constraint between bodies (a connect or a weld) holds its anchor and
+    # relative pose in its bodies' own frames, which the re-frame below doesn't move.
+    # One on the base body would silently point to the wrong place, so it is refused
+    # (one between sites is fine: the sites move with the base body's frame).
+    for equality in spec.equalities:
+        if equality.objtype == mujoco.mjtObj.mjOBJ_BODY and base_body in (
+            equality.name1,
+            equality.name2,
+        ):
+            raise ValueError(
+                f'The CAD export\'s equality constraint "{equality.name}" is on the '
+                f'base body "{base_body}", whose frame the datum block moves, which '
+                "would leave its anchor in the base body's old frame. Remove it (the "
+                'overlay\'s "removed_equalities") or give it between sites.'
+            )
+
     # Compile the model as it is so far and pose it at the reference pose.
     pose = _ReferencePose(spec)
     model, data = pose.model, pose.data
@@ -1736,18 +1760,73 @@ def _move_world_to_datum(spec: mujoco.MjSpec, base_body: str, datum_body: str) -
         -R_pas_base_to_world_new @ datumOrigin_base_baseOrigin
     )
 
-    # Write it into the base body. Its parent is the world (it has the free joint), so
-    # its pose is in world axes. The orientation is given as a quaternion, and its
-    # alternative orientation type is set to quaternion so an euler or axis angle in the
-    # MJCF doesn't override it.
+    # Then re-frame the base body at the datum: its own frame becomes the datum's (the
+    # world's, after the move), and everything on it keeps its place. The free joint is
+    # on the base body, so its state (its position, orientation, and angular velocity,
+    # which MuJoCo gives in the base body's own axes) is then the datum's, not that of
+    # whatever frame the CAD drew the base part in (the FAAV's carbon frame's own axes
+    # are the datum's turned -90 deg about z).
+    #
+    # Everything attached to the base body (its child bodies, geoms, sites, cameras,
+    # lights, and frames) moves into one new frame on it, posed at the base body's new
+    # pose. Each keeps its own pose relative to that frame, so its place in the world is
+    # the moved robot's. The base body itself is then posed at the world origin with the
+    # world's axes. Its parent is the world (it has the free joint), so its pose is in
+    # world axes; the orientation is given as a quaternion, with the alternative
+    # orientation type set to quaternion so an euler or axis angle in the MJCF doesn't
+    # override it.
     quat_wxyz = np.zeros(4)
     mujoco.mju_mat2Quat(
         quat_wxyz, np.ascontiguousarray(R_pas_base_to_world_new).ravel()
     )
     base = spec.body(base_body)
+    old_frames = list(base.frames)
+    frame = base.add_frame(pos=baseOrigin_world_worldOrigin_new, quat=quat_wxyz)
+    for element in (
+        list(base.bodies)
+        + list(base.geoms)
+        + list(base.sites)
+        + list(base.cameras)
+        + list(base.lights)
+        + old_frames
+    ):
+        element.set_frame(frame)
     base.alt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
-    base.quat = quat_wxyz
-    base.pos = baseOrigin_world_worldOrigin_new
+    base.quat = np.array([1.0, 0.0, 0.0, 0.0])
+    base.pos = np.zeros(3)
+
+    # The base body's own inertial isn't in the frame, so, if the MJCF gives it (rather
+    # than MuJoCo computing it from the geoms, which moved with the frame), it is
+    # rewritten in the base body's new frame, which is world axes after the move.
+    if not base.explicitinertial:
+        return
+    # The move is rigid: a point p in world axes goes to R_move (p - baseOrigin) +
+    # baseOrigin_new, and a tensor in world axes to R_move T R_move', with R_move the
+    # turn from the base body's old axes to its new ones (both in world axes). The
+    # tensor is written as fullinertia, in the base body's new frame. The MJCF may have
+    # given it as diaginertia (which MuJoCo refuses alongside fullinertia, so it is
+    # zeroed) with the inertial's own orientation (which MjSpec would still apply on top
+    # of fullinertia, so it is reset to the identity); checked for fullinertia,
+    # diaginertia, and diaginertia with a quat or an euler. MuJoCo's order is Ixx, Iyy,
+    # Izz, Ixy, Ixz, Iyz.
+    R_move = R_pas_base_to_world_new @ R_pas_base_to_world.T
+    baseCom_world_worldOrigin_new = (
+        R_move @ (data.xipos[base_id] - baseOrigin_world_worldOrigin)
+        + baseOrigin_world_worldOrigin_new
+    )
+    base_tensor_world_new = R_move @ _world_tensor(model, data, base_id) @ R_move.T
+    base.ipos = baseCom_world_worldOrigin_new
+    base.inertia = np.zeros(3)
+    base.ialt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
+    base.iquat = np.array([1.0, 0.0, 0.0, 0.0])
+    base.fullinertia = [
+        base_tensor_world_new[0, 0],
+        base_tensor_world_new[1, 1],
+        base_tensor_world_new[2, 2],
+        base_tensor_world_new[0, 1],
+        base_tensor_world_new[0, 2],
+        base_tensor_world_new[1, 2],
+    ]
 
 
 def _datum_mesh_check(

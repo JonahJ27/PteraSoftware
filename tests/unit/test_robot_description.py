@@ -1233,9 +1233,13 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
 
     def test_the_move_is_rigid_and_puts_the_datum_where_placed(self) -> None:
         """Test that the move only shifts the robot by the datum's place: every body's
-        position at the reference pose is its position without a datum block minus the
-        datum's origin there (the datum's axes are the airframe's), and that origin is
-        the datum part's position plus its turn applied to the offset."""
+        and every geom's position at the reference pose is its position without a datum
+        block minus the datum's origin there (the datum's axes are the airframe's), and
+        that origin is the datum part's position plus its turn applied to the offset.
+
+        The base body itself is left out: its own frame becomes the datum's (see the
+        next test), while its geom, which is its shape, is in.
+        """
         unmoved = self.load_with_datum(overlay_changes={})
         moved = self.reload_with_datum()
         unmoved_data = self._reference_data(unmoved)
@@ -1246,7 +1250,10 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
         datum_origin = np.array(fixtures.DATUM_PART_POS) + part_axes @ np.array(
             self.DATUM["offset_m"]
         )
+        base_id = unmoved.model.body(unmoved.base_body).id
         for body_id in range(1, unmoved.model.nbody):
+            if body_id == base_id:
+                continue
             with self.subTest(body=unmoved.model.body(body_id).name):
                 np.testing.assert_allclose(
                     moved_data.xpos[body_id],
@@ -1256,30 +1263,50 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
                 np.testing.assert_allclose(
                     moved_data.xmat[body_id], unmoved_data.xmat[body_id], atol=1e-12
                 )
+        np.testing.assert_allclose(
+            moved_data.geom_xpos, unmoved_data.geom_xpos - datum_origin, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            moved_data.geom_xmat, unmoved_data.geom_xmat, atol=1e-12
+        )
 
     def test_move_with_a_datum_turned_against_its_base_body(self) -> None:
         """Test the move on its own, with the datum's axes turned against the base
         body's (and the base body placed with euler angles, which the move must
-        override): the datum ends at the world origin with the world's axes, and the
-        datum stays where it was on the base body."""
+        override): the datum ends at the world origin with the world's axes, the base
+        body's own frame becomes the datum's, and everything keeps its place relative to
+        the datum: the part, the base body's geom, and the base body's center of mass
+        and inertia tensor (given as diaginertia with its own orientation, which the
+        move must rewrite)."""
         spec = mujoco.MjSpec.from_string(
             '<mujoco><worldbody><body name="base" pos="0.3 -0.1 0.2" '
             'euler="30 -20 50"><freejoint/>'
-            '<inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>'
+            '<inertial pos="0.01 -0.02 0.03" quat="0.9 0.1 0.3 0.2" mass="1" '
+            'diaginertia="1 2 2.5"/>'
+            '<geom name="base_box" type="box" size="0.03 0.02 0.01" '
+            'pos="0.02 0.01 -0.005" euler="5 10 15" mass="0"/>'
             '<body name="part" pos="0.05 0.02 -0.01" euler="-40 15 70">'
             '<inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>'
             '<site name="ptera_datum" pos="0.004 -0.002 0.001" '
             'euler="10 -25 35"/></body></body></worldbody></mujoco>'
         )
 
-        def datum_in_base(data: mujoco.MjData) -> np.ndarray:
-            # The datum's pose in the base body's frame, as a (4, 4) transformation.
-            base_axes = data.xmat[1].reshape(3, 3)
-            site_axes = data.site_xmat[0].reshape(3, 3)
+        def from_datum(
+            data: mujoco.MjData, axes: np.ndarray, point: np.ndarray
+        ) -> np.ndarray:
+            # A pose in the datum's frame, as a (4, 4) transformation.
+            datum_axes = data.site_xmat[0].reshape(3, 3)
             transform = np.eye(4)
-            transform[:3, :3] = base_axes.T @ site_axes
-            transform[:3, 3] = base_axes.T @ (data.site_xpos[0] - data.xpos[1])
+            transform[:3, :3] = datum_axes.T @ axes.reshape(3, 3)
+            transform[:3, 3] = datum_axes.T @ (point - data.site_xpos[0])
             return transform
+
+        def tensor_in_datum(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
+            # The base body's tensor about its center of mass, in the datum's axes.
+            principal = data.ximat[1].reshape(3, 3)
+            datum_axes = data.site_xmat[0].reshape(3, 3)
+            tensor_world = principal @ np.diag(model.body_inertia[1]) @ principal.T
+            return np.asarray(datum_axes.T @ tensor_world @ datum_axes)
 
         before_model = spec.compile()
         before_data = mujoco.MjData(before_model)
@@ -1288,15 +1315,91 @@ class TestRobotDescriptionDatum(_TemporaryFolderTestCase):
         model = spec.compile()
         data = mujoco.MjData(model)
         mujoco.mj_kinematics(model, data)
+
+        # The datum, and the base body's own frame, at the world origin with the world's
+        # axes.
         np.testing.assert_allclose(data.site_xpos[0], np.zeros(3), atol=1e-14)
         np.testing.assert_allclose(
             data.site_xmat[0].reshape(3, 3), np.eye(3), atol=1e-14
         )
+        np.testing.assert_allclose(data.xpos[1], np.zeros(3), atol=1e-14)
+        np.testing.assert_allclose(data.xmat[1].reshape(3, 3), np.eye(3), atol=1e-14)
+
+        # Everything else where it was relative to the datum.
+        for name, axes, point in (
+            ("part", "xmat", "xpos"),
+            ("base's geom", "geom_xmat", "geom_xpos"),
+        ):
+            index = 2 if name == "part" else 0
+            with self.subTest(name=name):
+                np.testing.assert_allclose(
+                    from_datum(
+                        data, getattr(data, axes)[index], getattr(data, point)[index]
+                    ),
+                    from_datum(
+                        before_data,
+                        getattr(before_data, axes)[index],
+                        getattr(before_data, point)[index],
+                    ),
+                    atol=1e-14,
+                )
         np.testing.assert_allclose(
-            datum_in_base(data),
-            datum_in_base(before_data),
+            from_datum(data, np.eye(3), data.xipos[1])[:3, 3],
+            from_datum(before_data, np.eye(3), before_data.xipos[1])[:3, 3],
             atol=1e-14,
         )
+        np.testing.assert_allclose(
+            tensor_in_datum(model, data),
+            tensor_in_datum(before_model, before_data),
+            atol=1e-14,
+        )
+        self.assertEqual(model.body_mass[1], before_model.body_mass[1])
+
+    def test_move_refuses_a_body_equality_on_the_base_body(self) -> None:
+        """Test that the move raises a ValueError for an equality constraint (a connect
+        or a weld) given on the base body, whose anchor is in the base body's frame and
+        so wouldn't follow the re-frame, and accepts one given between sites or between
+        two other bodies."""
+
+        def spec_with(equality: str) -> mujoco.MjSpec:
+            # A base body with the datum's part and a second part, both welded to it,
+            # each with a site, and the given equality.
+            return mujoco.MjSpec.from_string(
+                '<mujoco><worldbody><body name="base" pos="0.3 -0.1 0.2" '
+                'euler="30 -20 50"><freejoint/>'
+                '<inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>'
+                '<site name="base_site" pos="0.01 0 0"/>'
+                '<body name="part" pos="0.05 0.02 -0.01" euler="-40 15 70">'
+                '<inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>'
+                '<site name="ptera_datum" pos="0.004 -0.002 0.001"/></body>'
+                '<body name="other" pos="-0.05 0 0">'
+                '<inertial pos="0 0 0" mass="0.01" diaginertia="1e-6 1e-6 1e-6"/>'
+                '<site name="other_site" pos="0 0.01 0"/></body>'
+                "</body></worldbody>"
+                f"<equality>{equality}</equality></mujoco>"
+            )
+
+        for equality in (
+            '<connect name="on_base" body1="base" body2="other" anchor="0 0 0"/>',
+            '<connect name="on_base" body1="other" body2="base" anchor="0 0 0"/>',
+            '<weld name="on_base" body1="base" body2="other"/>',
+        ):
+            with self.subTest(equality=equality):
+                with self.assertRaisesRegex(
+                    ValueError, '"on_base" is on the base body'
+                ):
+                    robot_description._move_world_to_datum(
+                        spec_with(equality), "base", "part"
+                    )
+
+        for equality in (
+            '<connect name="sites" site1="base_site" site2="other_site"/>',
+            '<weld name="bodies" body1="part" body2="other"/>',
+        ):
+            with self.subTest(equality=equality):
+                spec = spec_with(equality)
+                robot_description._move_world_to_datum(spec, "base", "part")
+                spec.compile()
 
     def test_independent_of_the_cad_placement(self) -> None:
         """Test that with a datum block, moving and turning the whole assembly in the

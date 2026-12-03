@@ -25,6 +25,7 @@ This document describes the consistent pattern of immutability and lazy caching 
 - `MuJoCoCrankLinkageJoints`
 - `RobotDynamics`
 - `RobotFlapDrives`
+- `RobotWorld`
 
 The `Core*` classes live in `pterasoftware/_core.py` and own the shared slots and properties. The public classes extend their core parents, sometimes adding additional slots and sometimes inheriting everything with an empty `__slots__`. See each class section below for details on which attributes are defined at which level.
 
@@ -887,6 +888,12 @@ These read-only properties expose the named force components defined in [Axes, P
 ## `RobotFlapDrives` Class (`_robot_flap_drives.py`)
 
 `RobotFlapDrives` is a private class that runs a robot's `FlapDrive`s (their controllers and actuators) against its `RobotDynamics`. `dynamics`, `flap_drives`, and `control_period_s` are set in `__init__` and exposed by read-only properties, as are the wings' inertias it computes for the controllers (a private slot). Its mutable working state is the measured fluid torques (`set_measured_fluid_torques`), the operating points its FlapDrives pass to their aerodynamic models (`set_operating_points`), the last actuator forces (`last_actuator_forces`, a copy), and the next control update's time; `save_state` and `restore_state` save and put them back with the engine's state and every `FlapDrive`'s actuator state holders, restoring the holders last so the engine's re-evaluation can't advance them.
+
+---
+
+## `RobotWorld` Class (`_robot_world.py`)
+
+`RobotWorld` is a private class that maps a `RobotDescription`'s state between Earth axes and MuJoCo's world axes during a run (x north, y west, z up). It is fully immutable: `robot` is set in `__init__` and exposed by a read-only property, the rotation from the first `Airplane`'s body axes to the base body's axes and CgP1's place on the base body are measured once in `__init__` and held in private slots as read-only arrays, and `R_pas_E_to_world` is a read-only module constant. Its methods (`base_state`, `earth_state`, `gravity_world`, `gps_readings_E`, and `imu_R_pas_sensor_to_E`) are pure functions of their arguments; only `set_gravity` changes anything, and that is the model it is given.
 
 ---
 
