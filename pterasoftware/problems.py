@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.linalg import expm
+from scipy.spatial.transform import Rotation
 
 from . import (
     _core,
@@ -130,6 +131,53 @@ def _validate_approximations(
     # An Approximations validates its own options when it is built, and it is immutable,
     # so it can be stored as is, without a copy.
     return approximations
+
+
+def _attitude_increment(
+    R_pas_E_to_BP1: np.ndarray, R_reference_pas_E_to_BP1: np.ndarray
+) -> np.ndarray:
+    """Returns an attitude's turn from a reference attitude as a rotation vector, in
+    radians: the rotation vector of R_pas_E_to_BP1 @ R_reference_pas_E_to_BP1.T.
+
+    It exists so the free flight sub-iteration's attitude block works at any
+    orientation. It replaces the block's intrinsic zyx Euler angles, which are singular
+    at a pitch of +/- 90 degrees and jump between branches past it, so a relaxation
+    blending two trials on either side of the pole gave a meaningless attitude. Within
+    one time step the turn from the step's snapshot is small, far from the rotation
+    vector's own singularity at a half turn.
+
+    :param R_pas_E_to_BP1: A (3,3) ndarray of floats representing the attitude, the
+        passive rotation matrix from Earth axes to the first Airplane's body axes.
+    :param R_reference_pas_E_to_BP1: A (3,3) ndarray of floats representing the
+        reference attitude, in the same form.
+    :return: A (3,) ndarray of floats representing the rotation vector, in radians.
+    """
+    return np.asarray(
+        Rotation.from_matrix(R_pas_E_to_BP1 @ R_reference_pas_E_to_BP1.T).as_rotvec(),
+        dtype=float,
+    )
+
+
+def _attitude_from_increment(
+    attitudeIncrement: np.ndarray, R_reference_pas_E_to_BP1: np.ndarray
+) -> np.ndarray:
+    """Returns the attitude a rotation vector turns a reference attitude to, the inverse
+    of _attitude_increment.
+
+    It exists for the same reason as _attitude_increment, whose rotation vectors it
+    turns back into attitudes.
+
+    :param attitudeIncrement: A (3,) ndarray of floats representing the rotation vector,
+        in radians.
+    :param R_reference_pas_E_to_BP1: A (3,3) ndarray of floats representing the
+        reference attitude, the passive rotation matrix from Earth axes to the first
+        Airplane's body axes.
+    :return: A (3,3) ndarray of floats representing the attitude, in the same form.
+    """
+    return np.asarray(
+        Rotation.from_rotvec(attitudeIncrement).as_matrix() @ R_reference_pas_E_to_BP1,
+        dtype=float,
+    )
 
 
 def _first_relaxation_factor(
@@ -1621,6 +1669,7 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         self,
         x: np.ndarray,
         reference_operating_point: operating_point_mod.OperatingPoint,
+        R_reference_pas_E_to_BP1: np.ndarray,
     ) -> operating_point_mod.OperatingPoint:
         """Builds the next OperatingPoint from a rigid body state 12-vector.
 
@@ -1628,36 +1677,38 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         axes with angular quantities in radians (see _state_to_vector). Unlike a MuJoCo
         state, a relaxed trial state need not correspond to any state MuJoCo produced,
         so the OperatingPoint is built from the 12-vector directly. The attitude is
-        converted from radians to degrees and the angular rate is rotated from Earth
+        turned back from its rotation vector into a rotation matrix and then into the
+        Euler angles the OperatingPoint expects (which reproduce the matrix at any
+        attitude, the pitch pole included), and the angular rate is rotated from Earth
         axes back into the first Airplane's body axes and converted to degrees per
-        second, the form the OperatingPoint expects.
+        second.
 
         :param x: A (12,) ndarray of floats representing the rigid body state 12-vector,
             as produced by _state_to_vector.
         :param reference_operating_point: The current OperatingPoint, whose
             environmental quantities are carried across to the new OperatingPoint.
+        :param R_reference_pas_E_to_BP1: A (3,3) ndarray of floats representing the
+            reference attitude the 12-vector's attitude block is measured from (see
+            _state_to_vector).
         :return: The OperatingPoint describing the trial rigid body state.
         """
         position_E_Eo = x[0:3]
-        anglesRad_E_to_BP1_izyx = x[3:6]
         velocity_E__E = x[6:9]
         omegasRad_E__E = x[9:12]
 
-        angles_E_to_BP1_izyx = np.rad2deg(anglesRad_E_to_BP1_izyx)
+        # Changed for attitudes past a pitch of 90 degrees: the attitude block was the
+        # intrinsic zyx Euler angles in radians, converted to degrees here. It is now a
+        # rotation vector from the reference attitude (see _attitude_increment). The old
+        # lines were:
+        # anglesRad_E_to_BP1_izyx = x[3:6]
+        # angles_E_to_BP1_izyx = np.rad2deg(anglesRad_E_to_BP1_izyx)
+        R_pas_E_to_BP1 = _attitude_from_increment(x[3:6], R_reference_pas_E_to_BP1)
+        angles_E_to_BP1_izyx = _transformations.R_to_angles_izyx(R_pas_E_to_BP1)
 
         # Rotate the angular rate from Earth axes back into the first Airplane's body
-        # axes and convert to degrees per second for the OperatingPoint.
-        T_pas_E_CgP1_to_BP1_CgP1 = _transformations.generate_rot_T(
-            angles=angles_E_to_BP1_izyx,
-            passive=True,
-            intrinsic=True,
-            order="zyx",
-        )
-        omegas_BP1__E = np.rad2deg(
-            _transformations.apply_T_to_vectors(
-                T_pas_E_CgP1_to_BP1_CgP1, omegasRad_E__E, is_position=False
-            )
-        )
+        # axes (v_BP1 = R_pas_E_to_BP1 @ v_E) and convert to degrees per second for the
+        # OperatingPoint.
+        omegas_BP1__E = np.rad2deg(R_pas_E_to_BP1 @ omegasRad_E__E)
 
         return self._build_next_operating_point(
             position_E_Eo=position_E_Eo,
@@ -1729,29 +1780,41 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         )
 
     @staticmethod
-    def _state_to_vector(state: _mujoco_model.MuJoCoState) -> np.ndarray:
+    def _state_to_vector(
+        state: _mujoco_model.MuJoCoState, R_reference_pas_E_to_BP1: np.ndarray
+    ) -> np.ndarray:
         """Converts a MuJoCo state to the rigid body state 12-vector.
 
         The 12-vector concatenates the four blocks of the rigid body state, all
         expressed in Earth axes with angular quantities in radians, so the sub-
         iteration's residuals and updates are plain vector arithmetic: the CG position
-        (relative to the Earth origin, in meters), the intrinsic zyx Euler angles from
-        Earth axes to the first Airplane's body axes (in radians), the CG velocity
-        (observed from the Earth frame, in meters per second), and the body angular rate
-        (observed from the Earth frame, in radians per second). The MuJoCo state carries
-        the attitude as an orientation matrix and the angular rate in the first
-        Airplane's body axes in degrees per second, so this method extracts the Euler
-        angles, rotates the rate into Earth axes, and converts both angular quantities
-        to radians.
+        (relative to the Earth origin, in meters), the attitude's turn from the
+        reference attitude as a rotation vector (in radians, see _attitude_increment),
+        the CG velocity (observed from the Earth frame, in meters per second), and the
+        body angular rate (observed from the Earth frame, in radians per second). The
+        sub-iteration's reference attitude is its time step's snapshot, so the attitude
+        block stays small and is well defined at any attitude, a pitch past 90 degrees
+        included. The MuJoCo state carries the angular rate in the first Airplane's body
+        axes in degrees per second, so this method rotates it into Earth axes and
+        converts it to radians per second.
 
         :param state: A MuJoCo state, as returned by MuJoCoModel.get_state.
+        :param R_reference_pas_E_to_BP1: A (3,3) ndarray of floats representing the
+            reference attitude, the passive rotation matrix from Earth axes to the first
+            Airplane's body axes.
         :return: A (12,) ndarray of floats representing the rigid body state 12-vector.
         """
         R_pas_E_to_BP1 = state["R_pas_E_to_BP1"]
 
         position_E_Eo = state["position_E_Eo"]
-        anglesRad_E_to_BP1_izyx = np.deg2rad(
-            _transformations.R_to_angles_izyx(R_pas_E_to_BP1)
+        # Changed for attitudes past a pitch of 90 degrees: the attitude block was the
+        # intrinsic zyx Euler angles, which are singular at the pitch pole and jump
+        # branches past it (see _attitude_increment). The old lines were:
+        # anglesRad_E_to_BP1_izyx = np.deg2rad(
+        #     _transformations.R_to_angles_izyx(R_pas_E_to_BP1)
+        # )
+        attitudeIncrement = _attitude_increment(
+            R_pas_E_to_BP1, R_reference_pas_E_to_BP1
         )
         velocity_E__E = state["velocity_E__E"]
         # Rotate the angular rate from the first Airplane's body axes into Earth axes
@@ -1760,7 +1823,7 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         omegasRad_E__E = R_pas_E_to_BP1.T @ np.deg2rad(state["omegas_BP1__E"])
 
         return np.concatenate(
-            [position_E_Eo, anglesRad_E_to_BP1_izyx, velocity_E__E, omegasRad_E__E]
+            [position_E_Eo, attitudeIncrement, velocity_E__E, omegasRad_E__E]
         )
 
     def _step_airplane_movement(self) -> _core.CoreAirplaneMovement:
@@ -1905,7 +1968,13 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         # OperatingPoint is a placeholder. The trial OperatingPoint is supplied to each
         # trial.
         snapshot = self._mujoco_model.save_state()
-        snapshot_x = self._state_to_vector(self._mujoco_model.get_state())
+        # The snapshot's attitude, which the 12-vectors' attitude blocks are measured
+        # from (see _state_to_vector).
+        snapshot_state = self._mujoco_model.get_state()
+        R_snapshot_pas_E_to_BP1 = np.array(
+            snapshot_state["R_pas_E_to_BP1"], dtype=float
+        )
+        snapshot_x = self._state_to_vector(snapshot_state, R_snapshot_pas_E_to_BP1)
         # Changed for the arrays rewrite (step 7): the array path's trials mesh the next
         # time step's recorded step parameters, so it builds no transient SteadyProblem
         # and copies no Airplane.
@@ -1928,7 +1997,9 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
             loads=solver._current_step_loads if solver.use_arrays else None,
             airplane_step=step,
         )
-        trial_x = self._state_to_vector(self._advance_body(snapshot_interval_loads))
+        trial_x = self._state_to_vector(
+            self._advance_body(snapshot_interval_loads), R_snapshot_pas_E_to_BP1
+        )
 
         # Changed for speed (opt in): the first update's relaxation factor used to
         # always be _SUBITERATION_INITIAL_RELAXATION_FACTOR (the commented out line
@@ -1952,7 +2023,7 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
             # evaluate the aerodynamics at it, and assemble the Earth-axes interval
             # load.
             trial_operating_point = self._operating_point_from_vector(
-                trial_x, current_operating_point
+                trial_x, current_operating_point, R_snapshot_pas_E_to_BP1
             )
             trial_airplane = solver.evaluate_trial_aero_loads(
                 trial_operating_point, step
@@ -1967,7 +2038,9 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
 
             # Integrate the body from the snapshot under the trial load.
             self._mujoco_model.restore_state(snapshot)
-            propagated_x = self._state_to_vector(self._advance_body(interval_loads))
+            propagated_x = self._state_to_vector(
+                self._advance_body(interval_loads), R_snapshot_pas_E_to_BP1
+            )
 
             residual = propagated_x - trial_x
             increment = trial_x - snapshot_x
@@ -4036,6 +4109,7 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         self,
         x: np.ndarray,
         reference_operating_point: operating_point_mod.OperatingPoint,
+        R_reference_pas_E_to_BP1: np.ndarray,
     ) -> operating_point_mod.OperatingPoint:
         """Builds the next OperatingPoint from a rigid body state 12-vector.
 
@@ -4043,36 +4117,38 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         axes with angular quantities in radians (see _state_to_vector). Unlike a MuJoCo
         state, a relaxed trial state need not correspond to any state MuJoCo produced,
         so the OperatingPoint is built from the 12-vector directly. The attitude is
-        converted from radians to degrees and the angular rate is rotated from Earth
+        turned back from its rotation vector into a rotation matrix and then into the
+        Euler angles the OperatingPoint expects (which reproduce the matrix at any
+        attitude, the pitch pole included), and the angular rate is rotated from Earth
         axes back into the first Airplane's body axes and converted to degrees per
-        second, the form the OperatingPoint expects.
+        second.
 
         :param x: A (12,) ndarray of floats representing the rigid body state 12-vector,
             as produced by _state_to_vector.
         :param reference_operating_point: The current OperatingPoint, whose
             environmental quantities are carried across to the new OperatingPoint.
+        :param R_reference_pas_E_to_BP1: A (3,3) ndarray of floats representing the
+            reference attitude the 12-vector's attitude block is measured from (see
+            _state_to_vector).
         :return: The OperatingPoint describing the trial rigid body state.
         """
         position_E_Eo = x[0:3]
-        anglesRad_E_to_BP1_izyx = x[3:6]
         velocity_E__E = x[6:9]
         omegasRad_E__E = x[9:12]
 
-        angles_E_to_BP1_izyx = np.rad2deg(anglesRad_E_to_BP1_izyx)
+        # Changed for attitudes past a pitch of 90 degrees: the attitude block was the
+        # intrinsic zyx Euler angles in radians, converted to degrees here. It is now a
+        # rotation vector from the reference attitude (see _attitude_increment). The old
+        # lines were:
+        # anglesRad_E_to_BP1_izyx = x[3:6]
+        # angles_E_to_BP1_izyx = np.rad2deg(anglesRad_E_to_BP1_izyx)
+        R_pas_E_to_BP1 = _attitude_from_increment(x[3:6], R_reference_pas_E_to_BP1)
+        angles_E_to_BP1_izyx = _transformations.R_to_angles_izyx(R_pas_E_to_BP1)
 
         # Rotate the angular rate from Earth axes back into the first Airplane's body
-        # axes and convert to degrees per second for the OperatingPoint.
-        T_pas_E_CgP1_to_BP1_CgP1 = _transformations.generate_rot_T(
-            angles=angles_E_to_BP1_izyx,
-            passive=True,
-            intrinsic=True,
-            order="zyx",
-        )
-        omegas_BP1__E = np.rad2deg(
-            _transformations.apply_T_to_vectors(
-                T_pas_E_CgP1_to_BP1_CgP1, omegasRad_E__E, is_position=False
-            )
-        )
+        # axes (v_BP1 = R_pas_E_to_BP1 @ v_E) and convert to degrees per second for the
+        # OperatingPoint.
+        omegas_BP1__E = np.rad2deg(R_pas_E_to_BP1 @ omegasRad_E__E)
 
         return self._build_next_operating_point(
             position_E_Eo=position_E_Eo,
@@ -4144,29 +4220,41 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         )
 
     @staticmethod
-    def _state_to_vector(state: _mujoco_model.MuJoCoState) -> np.ndarray:
+    def _state_to_vector(
+        state: _mujoco_model.MuJoCoState, R_reference_pas_E_to_BP1: np.ndarray
+    ) -> np.ndarray:
         """Converts a MuJoCo state to the rigid body state 12-vector.
 
         The 12-vector concatenates the four blocks of the rigid body state, all
         expressed in Earth axes with angular quantities in radians, so the sub-
         iteration's residuals and updates are plain vector arithmetic: the CG position
-        (relative to the Earth origin, in meters), the intrinsic zyx Euler angles from
-        Earth axes to the first Airplane's body axes (in radians), the CG velocity
-        (observed from the Earth frame, in meters per second), and the body angular rate
-        (observed from the Earth frame, in radians per second). The MuJoCo state carries
-        the attitude as an orientation matrix and the angular rate in the first
-        Airplane's body axes in degrees per second, so this method extracts the Euler
-        angles, rotates the rate into Earth axes, and converts both angular quantities
-        to radians.
+        (relative to the Earth origin, in meters), the attitude's turn from the
+        reference attitude as a rotation vector (in radians, see _attitude_increment),
+        the CG velocity (observed from the Earth frame, in meters per second), and the
+        body angular rate (observed from the Earth frame, in radians per second). The
+        sub-iteration's reference attitude is its time step's snapshot, so the attitude
+        block stays small and is well defined at any attitude, a pitch past 90 degrees
+        included. The MuJoCo state carries the angular rate in the first Airplane's body
+        axes in degrees per second, so this method rotates it into Earth axes and
+        converts it to radians per second.
 
         :param state: A MuJoCo state, as returned by MuJoCoModel.get_state.
+        :param R_reference_pas_E_to_BP1: A (3,3) ndarray of floats representing the
+            reference attitude, the passive rotation matrix from Earth axes to the first
+            Airplane's body axes.
         :return: A (12,) ndarray of floats representing the rigid body state 12-vector.
         """
         R_pas_E_to_BP1 = state["R_pas_E_to_BP1"]
 
         position_E_Eo = state["position_E_Eo"]
-        anglesRad_E_to_BP1_izyx = np.deg2rad(
-            _transformations.R_to_angles_izyx(R_pas_E_to_BP1)
+        # Changed for attitudes past a pitch of 90 degrees: the attitude block was the
+        # intrinsic zyx Euler angles, which are singular at the pitch pole and jump
+        # branches past it (see _attitude_increment). The old lines were:
+        # anglesRad_E_to_BP1_izyx = np.deg2rad(
+        #     _transformations.R_to_angles_izyx(R_pas_E_to_BP1)
+        # )
+        attitudeIncrement = _attitude_increment(
+            R_pas_E_to_BP1, R_reference_pas_E_to_BP1
         )
         velocity_E__E = state["velocity_E__E"]
         # Rotate the angular rate from the first Airplane's body axes into Earth axes
@@ -4175,7 +4263,7 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         omegasRad_E__E = R_pas_E_to_BP1.T @ np.deg2rad(state["omegas_BP1__E"])
 
         return np.concatenate(
-            [position_E_Eo, anglesRad_E_to_BP1_izyx, velocity_E__E, omegasRad_E__E]
+            [position_E_Eo, attitudeIncrement, velocity_E__E, omegasRad_E__E]
         )
 
     def _step_airplane_movement(self) -> _core.CoreAirplaneMovement:
@@ -4304,7 +4392,13 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         # OperatingPoint is a placeholder. The trial OperatingPoint is supplied to each
         # trial.
         snapshot = self._save_body()
-        snapshot_x = self._state_to_vector(self._body_state())
+        # The snapshot's attitude, which the 12-vectors' attitude blocks are measured
+        # from (see _state_to_vector).
+        snapshot_state = self._body_state()
+        R_snapshot_pas_E_to_BP1 = np.array(
+            snapshot_state["R_pas_E_to_BP1"], dtype=float
+        )
+        snapshot_x = self._state_to_vector(snapshot_state, R_snapshot_pas_E_to_BP1)
         # Changed for the arrays rewrite (step 7): the array path's trials mesh the next
         # time step's recorded step parameters, so it builds no transient SteadyProblem
         # and copies no Airplane (and next_airplane is None).
@@ -4326,7 +4420,8 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
                 step,
                 loads=solver._current_step_loads if solver.use_arrays else None,
                 airplane_step=step,
-            )
+            ),
+            R_snapshot_pas_E_to_BP1,
         )
 
         # Changed for speed (opt in): the first update's relaxation factor used to
@@ -4351,7 +4446,7 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
             # evaluate the aerodynamics at it, and assemble the Earth-axes interval
             # load.
             trial_operating_point = self._operating_point_from_vector(
-                trial_x, current_operating_point
+                trial_x, current_operating_point, R_snapshot_pas_E_to_BP1
             )
             trial_airplane = solver.evaluate_trial_aero_loads(
                 trial_operating_point, step
@@ -4365,7 +4460,8 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
                     step,
                     loads=solver._current_step_loads if solver.use_arrays else None,
                     airplane_step=step + 1,
-                )
+                ),
+                R_snapshot_pas_E_to_BP1,
             )
 
             residual = propagated_x - trial_x

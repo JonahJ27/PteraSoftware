@@ -45,6 +45,14 @@ from tests.integration.fixtures import (
 # spring solver, one entry per time step: the speed (m/s), the angle of attack
 # (degrees), the pitch rate (degrees per second), the y component (radians) of the main
 # Wing's tip WingCrossSection's deformation angle, and the lift (N).
+#
+# Changed for attitudes past a pitch of 90 degrees: the stored results were regenerated
+# on 2026-12-03, when the free flight sub-iteration's attitude block became a rotation
+# vector from each time step's snapshot attitude instead of Euler angles (see
+# docs/STRONG_COUPLING.md, Section 10, item 3). The held time steps were unchanged to
+# round off, and the free flight ones moved by less than 1e-6 relative, the coupling's
+# convergence tolerance: the relaxation's path to each time step's fixed point changed,
+# not the fixed point.
 _FLAPPING_SPEEDS = np.array(
     [
         12.9,
@@ -53,15 +61,15 @@ _FLAPPING_SPEEDS = np.array(
         12.9,
         12.9,
         12.9,
-        13.0658635998,
-        13.2503870586,
-        13.455171883,
-        13.6620377497,
-        13.8518798757,
-        13.9957104136,
-        14.0583216807,
-        14.0020686936,
-        13.7939211714,
+        13.0658635999,
+        13.2503870788,
+        13.4551718994,
+        13.6620375888,
+        13.8518797149,
+        13.9957101752,
+        14.0583214527,
+        14.0020682261,
+        13.7939209785,
     ]
 )
 _FLAPPING_ALPHAS = np.array(
@@ -72,15 +80,15 @@ _FLAPPING_ALPHAS = np.array(
         3.3,
         3.3,
         3.3,
-        5.38547142866,
-        7.93813549418,
-        11.1031480743,
-        14.5299139388,
-        18.2190001972,
-        22.2062706973,
-        26.4854134894,
-        31.0361518645,
-        35.8216973333,
+        5.38547142348,
+        7.93813600675,
+        11.1031485351,
+        14.5299106176,
+        18.218996719,
+        22.2062668627,
+        26.4854102488,
+        31.0361488223,
+        35.8216944549,
     ]
 )
 _FLAPPING_PITCH_RATES = np.array(
@@ -91,15 +99,15 @@ _FLAPPING_PITCH_RATES = np.array(
         0,
         0,
         0,
-        -0.380533401113,
-        -0.468393076988,
-        -0.121404245944,
-        0.388874580499,
-        1.27877075901,
-        2.92971844634,
-        5.73987348944,
-        10.1288404417,
-        16.4439125149,
+        -0.380533419249,
+        -0.468391550434,
+        -0.121403047822,
+        0.38886218643,
+        1.27875991381,
+        2.92972219335,
+        5.73987875157,
+        10.1288459546,
+        16.4439160127,
     ]
 )
 _FLAPPING_TIP_DEFORMATION_RAD = np.array(
@@ -111,14 +119,14 @@ _FLAPPING_TIP_DEFORMATION_RAD = np.array(
         -0.0109849482662,
         -0.0283636391124,
         -0.0551148693785,
-        -0.0933349990218,
-        -0.143937443505,
-        -0.204816618217,
-        -0.27484585162,
-        -0.354107457868,
-        -0.442358700269,
-        -0.538966436467,
-        -0.642860688613,
+        -0.0933349996517,
+        -0.143937446338,
+        -0.204816625725,
+        -0.274845861737,
+        -0.354107469711,
+        -0.442358708026,
+        -0.538966418737,
+        -0.642860632563,
     ]
 )
 _FLAPPING_LIFTS = np.array(
@@ -129,15 +137,15 @@ _FLAPPING_LIFTS = np.array(
         -1612.1800063,
         -1856.87606528,
         -2175.8238938,
-        -1138.22920602,
-        -1514.51978248,
-        -2011.90003187,
-        -2252.70310864,
-        -2499.58469496,
-        -2773.69955416,
-        -3030.17066901,
-        -3241.95097667,
-        -3378.10174357,
+        -1138.22920956,
+        -1514.51928361,
+        -2011.90015408,
+        -2252.70713697,
+        -2499.58398481,
+        -2773.6972832,
+        -3030.17052004,
+        -3241.95137742,
+        -3378.10161137,
     ]
 )
 

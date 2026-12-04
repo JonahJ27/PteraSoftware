@@ -746,9 +746,10 @@ class TestFreeFlightUnsteadyProblemStateConversions(unittest.TestCase):
         """Test that _state_to_vector concatenates the position, attitude, velocity, and
         angular rate blocks in order, with the angular quantities converted to radians.
 
-        With an identity orientation the attitude block is zero and the body angular
-        rate carries into the Earth frame unchanged, so the only conversion to check is
-        degrees per second to radians per second on the angular rate.
+        With an identity orientation, measured from an identity reference, the attitude
+        block is zero and the body angular rate carries into the Earth frame unchanged,
+        so the only conversion to check is degrees per second to radians per second on
+        the angular rate.
         """
         state: _mujoco_model.MuJoCoState = {
             "position_E_Eo": np.array([1.0, 2.0, 3.0], dtype=float),
@@ -758,7 +759,7 @@ class TestFreeFlightUnsteadyProblemStateConversions(unittest.TestCase):
             "time": self.problem.delta_time,
         }
 
-        x = self.problem._state_to_vector(state)
+        x = self.problem._state_to_vector(state, np.eye(3))
 
         expected_x = np.concatenate(
             [
@@ -798,9 +799,18 @@ class TestFreeFlightUnsteadyProblemStateConversions(unittest.TestCase):
             "time": self.problem.delta_time,
         }
 
-        x = self.problem._state_to_vector(state)
+        # The reference attitude a few degrees from the state's, as a time step's
+        # snapshot is.
+        R_reference_pas_E_to_BP1 = _transformations.generate_rot_T(
+            angles=np.array([12.0, 17.0, 26.0]),
+            passive=True,
+            intrinsic=True,
+            order="zyx",
+        )[:3, :3]
+
+        x = self.problem._state_to_vector(state, R_reference_pas_E_to_BP1)
         operating_point = self.problem._operating_point_from_vector(
-            x, self.reference_operating_point
+            x, self.reference_operating_point, R_reference_pas_E_to_BP1
         )
 
         np.testing.assert_allclose(operating_point.CgP1_E_Eo, position_E_Eo)
@@ -825,7 +835,7 @@ class TestFreeFlightUnsteadyProblemStateConversions(unittest.TestCase):
         x[6] = 10.0
 
         operating_point = self.problem._operating_point_from_vector(
-            x, self.reference_operating_point
+            x, self.reference_operating_point, np.eye(3)
         )
 
         reference = self.reference_operating_point
@@ -839,6 +849,91 @@ class TestFreeFlightUnsteadyProblemStateConversions(unittest.TestCase):
             operating_point.surfacePoint_E_Eo, reference.surfacePoint_E_Eo
         )
         self.assertEqual(operating_point.externalFX_W, reference.externalFX_W)
+
+
+class TestFreeFlightUnsteadyProblemAttitudesPastTheEulerPole(unittest.TestCase):
+    """Tests that the sub-iteration's attitude block works through a pitch of 90 deg,
+    where intrinsic zyx Euler angles are singular and jump branches."""
+
+    def setUp(self) -> None:
+        """Set up a fresh FreeFlightUnsteadyProblem and its reference OperatingPoint."""
+        self.problem = (
+            problem_fixtures.make_basic_free_flight_unsteady_problem_fixture()
+        )
+        self.reference_operating_point = self.problem.steady_problems[0].operating_point
+
+    @staticmethod
+    def _R(angles_E_to_BP1_izyx: list[float]) -> np.ndarray:
+        """Returns the passive rotation matrix from Earth axes to body axes for
+        intrinsic zyx angles, in degrees."""
+        return np.asarray(
+            _transformations.generate_rot_T(
+                angles=np.array(angles_E_to_BP1_izyx, dtype=float),
+                passive=True,
+                intrinsic=True,
+                order="zyx",
+            )[:3, :3]
+        )
+
+    def _state(self, R_pas_E_to_BP1: np.ndarray) -> _mujoco_model.MuJoCoState:
+        """Returns a MuJoCo state at an attitude, with the other blocks fixed."""
+        return {
+            "position_E_Eo": np.array([1.0, 2.0, 3.0]),
+            "R_pas_E_to_BP1": R_pas_E_to_BP1,
+            "velocity_E__E": np.array([4.0, 0.0, -1.0]),
+            "omegas_BP1__E": np.array([0.0, 500.0, 0.0]),
+            "time": self.problem.delta_time,
+        }
+
+    def test_attitudes_either_side_of_the_pole_are_close(self) -> None:
+        """Test that two attitudes 1 deg apart in pitch, either side of 90 deg (whose
+        Euler angles differ by 180 deg in roll and yaw), give attitude blocks 1 deg
+        apart."""
+        R_before = self._R([0.0, 89.5, 0.0])
+        R_after = self._R([180.0, 89.5, 180.0])  # A pitch of 90.5 deg.
+        x_before = self.problem._state_to_vector(self._state(R_before), R_before)
+        x_after = self.problem._state_to_vector(self._state(R_after), R_before)
+        np.testing.assert_allclose(x_before[3:6], 0.0, atol=1e-15)
+        self.assertAlmostEqual(
+            float(np.linalg.norm(x_after[3:6] - x_before[3:6])), np.deg2rad(1.0)
+        )
+
+    def test_a_blend_across_the_pole_is_the_attitude_between(self) -> None:
+        """Test that the midpoint of two trial states either side of the pole, as the
+        relaxation blends them, is the attitude midway between them (a pitch of 90 deg),
+        with its angular rate kept."""
+        R_before = self._R([0.0, 89.5, 0.0])
+        R_after = self._R([180.0, 89.5, 180.0])
+        x_before = self.problem._state_to_vector(self._state(R_before), R_before)
+        x_after = self.problem._state_to_vector(self._state(R_after), R_before)
+        blend = 0.5 * (x_before + x_after)
+        operating_point = self.problem._operating_point_from_vector(
+            blend, self.reference_operating_point, R_before
+        )
+        R_blend = self._R(list(operating_point.angles_E_to_BP1_izyx))
+        # The OperatingPoint's Euler angles take the pitch by an arcsine, which near the
+        # pole loses precision to about the square root of float64's epsilon (1.5e-8),
+        # so the attitude they give back is that close.
+        np.testing.assert_allclose(R_blend, self._R([0.0, 90.0, 0.0]), atol=3e-8)
+        np.testing.assert_allclose(
+            operating_point.omegas_BP1__E, [0.0, 500.0, 0.0], atol=1e-9
+        )
+
+    def test_round_trip_at_the_pole(self) -> None:
+        """Test that a state at a pitch of exactly 90 deg round trips through the
+        12-vector and the OperatingPoint to the same attitude and angular rate."""
+        R_pole = self._R([30.0, 90.0, -40.0])
+        R_reference = self._R([0.0, 88.0, 0.0])
+        x = self.problem._state_to_vector(self._state(R_pole), R_reference)
+        operating_point = self.problem._operating_point_from_vector(
+            x, self.reference_operating_point, R_reference
+        )
+        np.testing.assert_allclose(
+            self._R(list(operating_point.angles_E_to_BP1_izyx)), R_pole, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            operating_point.omegas_BP1__E, [0.0, 500.0, 0.0], atol=1e-9
+        )
 
 
 class TestFreeFlightUnsteadyProblemRelaxationWeights(unittest.TestCase):
