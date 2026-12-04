@@ -355,27 +355,36 @@ class TestRobotProblem(unittest.TestCase):
     def test_geometry_check_reports_a_moved_wing(self) -> None:
         """Test that the first time step's Wing is checked against the robot's wing:
 
-        its leading edge root's distance from the root frame is reported, 0 mm as built
-        and 5 mm with the Wing moved 5 mm.
+        its leading edge root's distance from the root frame's plane is reported, 0 mm
+        as built, still about 0 mm with the Wing moved 5 mm along geometry x (in the
+        plane, which isn't an error), and most of 5 mm with it moved 5 mm up (off the
+        plane, which the test robot's root frame tilts about 22.5 deg from level).
         """
         pattern = re.compile(r"leading edge root is ([0-9.]+) mm")
-        for shift_m, expected_mm in ((0.0, 0.0), (0.005, 5.0)):
+        for shift_m, low_mm, high_mm in (
+            ((0.0, 0.0, 0.0), 0.0, 0.001),
+            # The test robot's root frame's x axis is 0.17 deg off geometry x, so this
+            # leaves the plane by a hundredth of a millimeter.
+            ((0.005, 0.0, 0.0), 0.0, 0.02),
+            ((0.0, 0.0, 0.005), 4.0, 5.0),
+        ):
             with self.subTest(shift_m=shift_m):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     fixtures.make_robot_problem_fixture(
-                        self.robot, ler_shift_m=(shift_m, 0.0, 0.0), quiet=False
+                        self.robot, ler_shift_m=shift_m, quiet=False
                     )
                     distances = [
                         float(match.group(1))
                         for warning in caught
                         if (match := pattern.search(str(warning.message)))
                     ]
-                if expected_mm == 0.0 and not distances:
+                if high_mm < 1.0 and not distances:
                     # A Wing that matches within the tolerances doesn't warn.
                     continue
                 self.assertEqual(len(distances), 1)
-                self.assertAlmostEqual(distances[0], expected_mm, places=3)
+                self.assertGreaterEqual(distances[0], low_mm)
+                self.assertLessEqual(distances[0], high_mm)
 
     def test_aerodynamic_loads_are_withheld_for_the_discarded_steps(self) -> None:
         """Test that the Wing's loads reach its body from time step step_discards on,

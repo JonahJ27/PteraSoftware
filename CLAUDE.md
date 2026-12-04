@@ -141,8 +141,8 @@ Requires Python 3.11, but active development is done in 3.14
 - `robots/`: Directory with one folder per robot (`faav/`, `pterosaur/`), each holding its hardware parameters and its MuJoCo robot model's files. Each robot's `cad/` subfolder holds its CAD export (MJCF, URDF, and meshes) and is not included in version control
     - `*_crank_linkage.json`, `*_powertrain.json`: The crank linkage's geometry and the powertrain's motor, controller, gearbox, and gains, which the flap driven examples and the robot model load
     - `*_wing.json` (for example `faav_small_wing.json`): A full wing (outline, airfoil, meshing, masses, and torsional springs) for the flap driven examples without the robot model
-    - `*_wing_mujoco.json` (for example `faav_small_wing_mujoco.json`): A wing's part masses, flap inertias, membrane density, and torsional springs only, for the robot model, whose CAD defines the wing's shape
-    - `*_mujoco_overlay.json`: Ptera Software's overlay for the robot's MuJoCo model, which `RobotDescription` reads (format in `robot_description.py`'s module docstring)
+    - `*_mujoco_wings.json` (for example `faav_mujoco_wings.json`): The robot model's wings, which the overlay's `wings_path` names: each drive's wings (their airfoil and meshing, sliced from the CAD, and their part masses, flap inertias, membrane density, and torsional springs, which `RobotDescription` reads) and the surfaces on the airframe (a tail's, by name, with each surface's outboard side, hinge, airfoil, and meshing), which `multibody_airplane.build_multibody_airplane` reads. It holds no CAD names
+    - `*_mujoco_overlay.json`: Ptera Software's overlay for the robot's MuJoCo model, which `RobotDescription` reads (format in `robot_description.py`'s module docstring). It names every CAD body the robot model uses (the base, the drives' joints and wing parts, and the surfaces')
     - `*_sensors.json`: The robot's sensors and their placements (offsets from the parts they're mounted on), which the overlay points to
 - `scripts/`: Directory with maintenance and tooling scripts
     - `hero_generation/`: Scripts for creating and finalizing the README hero graphic

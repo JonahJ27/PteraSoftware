@@ -914,7 +914,7 @@ The flap histories it inherits are filled from the robot, and `flap_transmission
 
 ## `MultibodyAirplane` Class (`multibody_airplane.py`)
 
-`MultibodyAirplane` holds a robot's Airplane with the robot body that carries each of its Wings' loads and the Wings each drive flaps, as `build_multibody_airplane` returns them. It is fully immutable: `airplane`, `wing_bodies` (a tuple), `drive_wing_indices` (a tuple of tuples), and `symmetryPoint_G_Cg` (a read-only array) are set in `__init__` and exposed by read-only properties. The `Airplane` itself follows its own class's rules. `airplane_movement` builds a new `AeroelasticAirplaneMovement` on each call and changes nothing.
+`MultibodyAirplane` holds a robot's Airplane with the robot body that carries each of its Wings' loads and the Wings each drive flaps, as `build_multibody_airplane` returns them. It is fully immutable: `airplane`, `wing_bodies` (a tuple), `drive_wing_indices` (a tuple of tuples), `symmetryPoint_G_Cg` (a read-only array), and `rotation_point_offsets` (copies on each access) are set in `__init__` and exposed by read-only properties, and a private copy of the `Airplane` with the wings level (which the movement starts from) is held in a slot. The `Airplane` itself follows its own class's rules. `airplane_movement` builds a new `AeroelasticAirplaneMovement` on each call and changes nothing.
 
 ---
 

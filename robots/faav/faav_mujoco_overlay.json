@@ -21,6 +21,7 @@
     "Inverted-V-Tail-Assembly-30_1__Revolute-21"
   ],
   "sensors_path": "faav_sensors.json",
+  "wings_path": "faav_mujoco_wings.json",
   "drives": [
     {
       "name": "flap",
@@ -42,7 +43,6 @@
       "wings": [
         {
           "joint": "wing",
-          "parameters_path": "faav_small_wing_mujoco.json",
           "root_body": "Wing-Roots-Rod-Sleeve_2",
           "root_angles_izyx_deg": [0.0, 90.0, -90.0],
           "leading_edge": {"body": "Wing-Roots-Rod-Sleeve_2", "mass_source": "cad_shape"},
@@ -50,7 +50,6 @@
         },
         {
           "joint": "mirrored_wing",
-          "parameters_path": "faav_small_wing_mujoco.json",
           "root_body": "Wing-Roots-Rod-Sleeve_1",
           "root_angles_izyx_deg": [0.0, 90.0, -90.0],
           "leading_edge": {"body": "Wing-Roots-Rod-Sleeve_1", "mass_source": "cad_shape"},
@@ -58,5 +57,12 @@
         }
       ]
     }
+  ],
+  "surfaces": [
+    {"name": "Right Tail Fin", "bodies": ["Inverted-V-Tail-Assembly-30_1__Fin-Large_2"]},
+    {"name": "Right Tail Ruddervator", "bodies": ["Inverted-V-Tail-Assembly-30_1__Ruddervator-Large_1"]},
+    {"name": "Left Tail Fin", "bodies": ["Inverted-V-Tail-Assembly-30_1__Fin-Large_1"]},
+    {"name": "Left Tail Ruddervator", "bodies": ["Inverted-V-Tail-Assembly-30_1__Ruddervator-Large_2"]},
+    {"name": "Vertical Fin", "bodies": ["Inverted-V-Tail-Assembly-30_1__Vertical-Fin_1"]}
   ]
 }

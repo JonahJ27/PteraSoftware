@@ -1,5 +1,6 @@
 """This module contains classes to test the RobotDescription class."""
 
+import json
 import shutil
 import tempfile
 import unittest
@@ -481,7 +482,6 @@ class TestRobotDescriptionWingMasses(_TemporaryFolderTestCase):
         wings: list[dict[str, Any]] = [
             {
                 "joint": "wing",
-                "parameters_path": "wing.json",
                 "root_body": "wing",
                 "leading_edge": {"body": "no_such_body", "mass_source": "cad"},
                 "membrane": {"body": "wing_membrane", "mass_source": "cad"},
@@ -496,7 +496,6 @@ class TestRobotDescriptionWingMasses(_TemporaryFolderTestCase):
         wings: list[dict[str, Any]] = [
             {
                 "joint": "tail",
-                "parameters_path": "wing.json",
                 "root_body": "wing",
                 "leading_edge": {"body": "wing_leading_edge", "mass_source": "cad"},
                 "membrane": {"body": "wing_membrane", "mass_source": "cad"},
@@ -531,7 +530,6 @@ class TestRobotDescriptionMarkers(_TemporaryFolderTestCase):
         return [
             {
                 "joint": "wing",
-                "parameters_path": "wing.json",
                 "root_body": "wing",
                 **root,
                 "leading_edge": {"body": "wing_leading_edge", "mass_source": "cad"},
@@ -666,7 +664,6 @@ class TestRobotDescriptionMarkers(_TemporaryFolderTestCase):
         wings = [
             {
                 "joint": "wing",
-                "parameters_path": "wing.json",
                 "root_body": "wing",
                 "leading_edge": {"body": "wing", "mass_source": "cad"},
                 "membrane": {"body": "wing_membrane", "mass_source": "cad"},
@@ -755,7 +752,6 @@ class TestRobotDescriptionMarkers(_TemporaryFolderTestCase):
         wings = [
             {
                 "joint": "wing",
-                "parameters_path": "wing.json",
                 "root_body": "wing",
                 "root_angles_izyx_deg": [0.0, 0.0, 180.0],
                 "leading_edge": {"body": "wing", "mass_source": "cad"},
@@ -1857,6 +1853,83 @@ class TestRobotSensorNoise(_TemporaryFolderTestCase):
         np.testing.assert_array_equal(values["position_noise_std_m"], [1.0, 2.0, 3.0])
         with self.assertRaises(ValueError):
             values["position_noise_std_m"][0] = 0.0  # type: ignore[index]
+
+
+class TestRobotDescriptionWingsFile(_TemporaryFolderTestCase):
+    """This is a class with functions to test the overlay's "wings_path": the wings file
+    whose "drive_wings" entries give each drive's wings' masses."""
+
+    def test_wings_path_is_kept(self) -> None:
+        """Test that the wings file's path is kept, relative to the overlay's folder."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            robot = self.load(with_rotor=True, with_wings=True)
+        self.assertEqual(robot.wings_path, self.folder / "wings.json")
+
+    def test_missing_wings_path_raises(self) -> None:
+        """Test that a drive with wings and no "wings_path" raises a ValueError."""
+        with self.assertRaisesRegex(ValueError, "wings_path"):
+            self.load(with_wings=True, overlay_changes={"wings_path": None})
+
+    def test_missing_drive_entry_raises(self) -> None:
+        """Test that a wings file with no entry for a drive raises a ValueError."""
+        overlay_path = fixtures.write_robot_folder_fixture(self.folder, with_wings=True)
+        (self.folder / "wings.json").write_text(
+            json.dumps({"drive_wings": []}), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "one entry per drive"):
+            robot_description.RobotDescription(overlay_path)
+
+
+class TestRobotDescriptionSurfaces(_TemporaryFolderTestCase):
+    """This is a class with functions to test the overlay's "surfaces": each CAD
+    surface's name and CAD bodies, which RobotDescription.surface_bodies gives."""
+
+    def _load_with_surfaces(self, surfaces: Any) -> robot_description.RobotDescription:
+        """Writes the test robot with the overlay's "surfaces" set and loads it."""
+        overlay_path = fixtures.write_robot_folder_fixture(self.folder)
+        overlay = json.loads(overlay_path.read_text(encoding="utf-8"))
+        overlay["surfaces"] = surfaces
+        overlay_path.write_text(json.dumps(overlay), encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return robot_description.RobotDescription(overlay_path)
+
+    def test_surfaces_are_loaded(self) -> None:
+        """Test that each surface's bodies are kept by its name, in the overlay's order,
+        and that an overlay without surfaces gives none."""
+        robot = self._load_with_surfaces(
+            [
+                {"name": "Tail", "bodies": ["tail"]},
+                {"name": "Frame", "bodies": ["airframe", "gearbox"]},
+            ]
+        )
+        self.assertEqual(
+            robot.surface_bodies,
+            {"Tail": ("tail",), "Frame": ("airframe", "gearbox")},
+        )
+        self.assertEqual(list(robot.surface_bodies), ["Tail", "Frame"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assertEqual(self.load().surface_bodies, {})
+
+    def test_bad_surfaces_raise(self) -> None:
+        """Test that a missing body, a repeated name, and malformed entries raise a
+        ValueError."""
+        cases = {
+            "no body named": [{"name": "Tail", "bodies": ["no_such_body"]}],
+            "twice": [
+                {"name": "Tail", "bodies": ["tail"]},
+                {"name": "Tail", "bodies": ["airframe"]},
+            ],
+            "must be a list": {"name": "Tail", "bodies": ["tail"]},
+            "list of body names": [{"name": "Tail", "bodies": []}],
+            "JSON object": ["tail"],
+        }
+        for message, surfaces in cases.items():
+            with self.subTest(case=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load_with_surfaces(surfaces)
 
 
 if __name__ == "__main__":

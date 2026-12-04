@@ -75,7 +75,11 @@ class WingGeometryErrors(NamedTuple):
     Distances are in meters, and angles in degrees.
     """
 
-    # The distance between the Wing's leading edge root and the root frame's origin.
+    # The distance of the Wing's leading edge root from the root frame's plane (its x
+    # and y axes through its origin): a Wing whose outline starts aft of the pivot along
+    # its chord, or inboard of it along its span, as a CAD wing with a root cutout or a
+    # membrane reaching past its pivot does, is still on its wing. That it flaps about
+    # the hinge is the rotation point's check.
     ler_distance_m: float
     # The angle between the Wing's wing axes' x axis and the root frame's x axis.
     x_axis_angle_deg: float
@@ -456,8 +460,15 @@ class RobotLoads:
         flap_angle_deg = _angle_deg(flapAxis_GP1, hingeAxis_GP1)
         flap_angle_deg = min(flap_angle_deg, 180.0 - flap_angle_deg)
 
+        # The leading edge root's distance from the root frame's plane: its offset from
+        # the origin along the plane's normal (the root frame's x axis crossed with its
+        # y axis).
+        normalRoot_GP1 = np.cross(xAxisRoot_GP1, yAxisRoot_GP1)
+        normalRoot_GP1 = normalRoot_GP1 / np.linalg.norm(normalRoot_GP1)
+        lerOffset_GP1 = ler_GP1_CgP1 - rootOrigin_GP1_CgP1
+
         return WingGeometryErrors(
-            ler_distance_m=float(np.linalg.norm(ler_GP1_CgP1 - rootOrigin_GP1_CgP1)),
+            ler_distance_m=float(abs(np.dot(lerOffset_GP1, normalRoot_GP1))),
             x_axis_angle_deg=_angle_deg(xAxisWn_GP1, xAxisRoot_GP1),
             y_axis_angle_deg=_angle_deg(yAxisWn_GP1, yAxisRoot_GP1),
             rotation_point_distance_m=float(np.linalg.norm(perpendicular_GP1)),
@@ -509,7 +520,7 @@ class RobotLoads:
                 f'{self._wing_bodies[wing_index]}" (tolerances '
                 f"{distance_tolerance_m * 1e3:g} mm and {angle_tolerance_deg:g} deg): "
                 f"its leading edge root is {errors.ler_distance_m * 1e3:.3f} mm from "
-                f"the root frame's origin, its wing axes' x and y axes are "
+                f"the root frame's plane, its wing axes' x and y axes are "
                 f"{errors.x_axis_angle_deg:.3f} and {errors.y_axis_angle_deg:.3f} deg "
                 f"from the root frame's, its rotation point is "
                 f"{errors.rotation_point_distance_m * 1e3:.3f} mm from the hinge's "

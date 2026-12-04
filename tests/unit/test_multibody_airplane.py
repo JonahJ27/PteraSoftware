@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from tests.unit.fixtures import multibody_airplane_fixtures as fixtures
 _WORLD_TO_G = np.diag([-1.0, 1.0, -1.0])
 
 
-def _station_ys(sections: list[Any]) -> np.ndarray:
+def _station_ys(sections: Sequence[Any]) -> np.ndarray:
     """Returns WingCrossSections' stations along the span, from their offsets (m)."""
     return np.cumsum([section.Lp_Wcsp_Lpp[1] for section in sections])
 
@@ -179,7 +180,7 @@ class TestBuildMultibodyAirplaneMirroredDrive(unittest.TestCase):
         """Load the robot and build its Airplane once."""
         cls.robot = fixtures.load_mirrored_robot_fixture()
         cls.built = mba.build_multibody_airplane(
-            cls.robot, [fixtures.wing_parameters_fixture()], flap_angles_deg=[12.0]
+            cls.robot, fixtures.outline_aerodynamics_fixture(), flap_angles_deg=[12.0]
         )
 
     def test_one_symmetric_wing_and_its_reflection(self) -> None:
@@ -245,7 +246,7 @@ class TestBuildMultibodyAirplaneMirroredDrive(unittest.TestCase):
             chordwise_spacing="uniform",
         )
         built = mba.build_multibody_airplane(
-            self.robot, [fixtures.wing_parameters_fixture()], extra_wings=[extra]
+            self.robot, fixtures.outline_aerodynamics_fixture(), extra_wings=[extra]
         )
         self.assertEqual(len(built.airplane.wings), 4)
         self.assertEqual(built.wing_bodies[2:], (None, None))
@@ -263,21 +264,26 @@ class TestBuildMultibodyAirplaneMirroredDrive(unittest.TestCase):
             )
 
     def test_rejects_bad_inputs(self) -> None:
-        """Test that a robot that isn't a RobotDescription, the wrong number of wing
-        files, or a flap angle that isn't finite or within 90 deg raises."""
-        parameters = fixtures.wing_parameters_fixture()
+        """Test that a robot that isn't a RobotDescription, a drive wings list of the
+        wrong length, an entry with an unknown shape or an outline without a wing file,
+        or a flap angle that isn't finite or within 90 deg raises."""
+        aerodynamics = fixtures.outline_aerodynamics_fixture()
         with self.assertRaises(TypeError):
-            mba.build_multibody_airplane("robot", [parameters])  # type: ignore[arg-type]
-        for wing_parameters, flap_angles in (
-            ([parameters, parameters], None),
-            ([parameters], [95.0]),
-            ([parameters], [float("nan")]),
-            ([parameters], [1.0, 2.0]),
-        ):
-            with self.subTest(wings=len(wing_parameters), flap_angles=flap_angles):
+            mba.build_multibody_airplane("robot", aerodynamics)  # type: ignore[arg-type]
+        cases: list[tuple[dict[str, Any], Any]] = [
+            (fixtures.outline_aerodynamics_fixture(2), None),
+            ({"drive_wings": [{"shape": "mesh"}]}, None),
+            ({"drive_wings": [{"shape": "outline"}]}, None),
+            ({}, None),
+            (aerodynamics, [95.0]),
+            (aerodynamics, [float("nan")]),
+            (aerodynamics, [1.0, 2.0]),
+        ]
+        for index, (case, flap_angles) in enumerate(cases):
+            with self.subTest(case=index):
                 with self.assertRaises(ValueError):
                     mba.build_multibody_airplane(
-                        self.robot, wing_parameters, flap_angles_deg=flap_angles
+                        self.robot, case, flap_angles_deg=flap_angles
                     )
 
 
@@ -291,7 +297,9 @@ class TestBuildMultibodyAirplaneOneWingDrives(unittest.TestCase):
         roots), and each Wing is flapped by its own drive."""
         robot = fixtures.load_sided_robot_fixture(("left", "right"))
         parameters = fixtures.wing_parameters_fixture()
-        built = mba.build_multibody_airplane(robot, [parameters, parameters])
+        built = mba.build_multibody_airplane(
+            robot, fixtures.outline_aerodynamics_fixture(2)
+        )
         left_root = _root_G(robot, robot.drives[0].wing_root_sites["wing"])
         right_root = _root_G(robot, robot.drives[1].wing_root_sites["wing"])
         center_y = 0.5 * (left_root[1] + right_root[1])
@@ -311,7 +319,7 @@ class TestBuildMultibodyAirplaneOneWingDrives(unittest.TestCase):
         plane."""
         robot = fixtures.load_sided_robot_fixture(("left",))
         built = mba.build_multibody_airplane(
-            robot, [fixtures.wing_parameters_fixture()]
+            robot, fixtures.outline_aerodynamics_fixture()
         )
         datum = _root_G(robot, "ptera_datum")
         self.assertAlmostEqual(built.symmetryPoint_G_Cg[1], datum[1], places=12)
@@ -332,7 +340,9 @@ class TestBuildMultibodyAirplaneOneWingDrives(unittest.TestCase):
                     for drive in robot.drives
                 ]
                 built = mba.build_multibody_airplane(
-                    robot, [parameters, parameters], flap_angles_deg=flaps
+                    robot,
+                    fixtures.outline_aerodynamics_fixture(2),
+                    flap_angles_deg=flaps,
                 )
                 dynamics.set_state(
                     np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
@@ -352,6 +362,445 @@ class TestBuildMultibodyAirplaneOneWingDrives(unittest.TestCase):
                     self.assertLess(errors.ler_distance_m, 1e-9)
                     self.assertLess(errors.rotation_point_distance_m, 1e-9)
                     self.assertLess(errors.flap_axis_angle_deg, 1e-6)
+
+
+class TestCadSlicing(unittest.TestCase):
+    """This is a class with functions to test the CAD slicing helpers on hand built
+    triangles."""
+
+    def test_slice_finds_the_edges_of_a_plate(self) -> None:
+        """Test that slicing two triangles forming a trapezoid (chord 60 mm at the root
+        to 30 mm at 150 mm) gives its leading and trailing edges at a station, and
+        nothing past its tip."""
+        corners = np.array(
+            [[0.0, 0.0, 0.0], [0.0, 0.15, 0.0], [0.03, 0.15, 0.0], [0.06, 0.0, 0.0]]
+        )
+        triangles = np.array([corners[[0, 1, 2]], corners[[0, 2, 3]]])
+        origin = np.zeros(3)
+        chord = np.array([1.0, 0.0, 0.0])
+        span = np.array([0.0, 1.0, 0.0])
+        cut = mba._slice_edges(triangles, origin, chord, span, 0.05)
+        assert cut is not None
+        self.assertAlmostEqual(cut[0], 0.0, places=12)
+        self.assertAlmostEqual(cut[1], 0.05, places=12)
+        self.assertIsNone(mba._slice_edges(triangles, origin, chord, span, 0.2))
+
+    def test_leading_edges_follow_the_outline(self) -> None:
+        """Test that each station's leading edge is where the outline's is, and that the
+        root station's is returned (where the Wing's leading edge root goes): on a plate
+        whose leading edge starts 2 mm forward of the origin and runs straight back to
+        it at the tip, the stations' leading edges are on that line."""
+        corners = np.array(
+            [[-0.002, 0.0, 0.0], [0.0, 0.15, 0.0], [0.03, 0.15, 0.0], [0.06, 0.0, 0.0]]
+        )
+        triangles = np.array([corners[[0, 1, 2]], corners[[0, 2, 3]]])
+        origin = np.zeros(3)
+        chord = np.array([1.0, 0.0, 0.0])
+        span = np.array([0.0, 1.0, 0.0])
+        meshing = {
+            "spanwise_panel_width_m": 0.05,
+            "spanwise_spacing": "uniform",
+            "root_chord_m": 0.001,
+        }
+        sections, root_leading_edge = mba._cad_cross_sections(
+            lambda station: mba._slice_edges(triangles, origin, chord, span, station),
+            0.15,
+            meshing,
+            "naca0012",
+            "plate",
+        )
+        leading_edges = root_leading_edge + np.cumsum(
+            [section.Lp_Wcsp_Lpp[0] for section in sections]
+        )
+        probes = np.array([1e-5, 0.05, 0.1, 0.15 - 1e-5])
+        npt.assert_allclose(leading_edges, -0.002 + 0.002 * probes / 0.15, atol=1e-12)
+
+    def test_a_spar_ahead_of_a_root_cutout_is_not_the_leading_edge(self) -> None:
+        """Test that a wing's leading edge is its spar's only where the spar touches the
+        membrane (within 3 mm): at a station where the membrane starts 100 mm aft (a
+        cutout at the root) the leading edge is the membrane's, and where it starts 2 mm
+        aft of the spar's back, the spar's."""
+
+        def plate(leading_edge: float, trailing_edge: float) -> np.ndarray:
+            # A plate spanning 0 to 0.1 m with straight edges, as two triangles.
+            corners = np.array(
+                [
+                    [leading_edge, 0.0, 0.0],
+                    [leading_edge, 0.1, 0.0],
+                    [trailing_edge, 0.1, 0.0],
+                    [trailing_edge, 0.0, 0.0],
+                ]
+            )
+            return np.array([corners[[0, 1, 2]], corners[[0, 2, 3]]])
+
+        spar = plate(0.0, 0.002)
+        origin = np.zeros(3)
+        chord = np.array([1.0, 0.0, 0.0])
+        span = np.array([0.0, 1.0, 0.0])
+        for membrane_start, expected in ((0.1, 0.1), (0.004, 0.0)):
+            with self.subTest(membrane_start=membrane_start):
+                cut = mba._wing_cut(
+                    spar, plate(membrane_start, 0.2), origin, chord, span, 0.05
+                )
+                assert cut is not None
+                self.assertAlmostEqual(cut[0], expected, places=12)
+                self.assertAlmostEqual(cut[1], 0.2, places=12)
+
+    def test_span_stations(self) -> None:
+        """Test that the stations are the span over the panel width, rounded, panels,
+        equally spaced or on a cosine."""
+        meshing: dict[str, Any] = {
+            "spanwise_panel_width_m": 0.02,
+            "spanwise_spacing": "uniform",
+        }
+        npt.assert_allclose(
+            mba._span_stations(0.15, meshing), np.linspace(0.0, 0.15, 9), atol=1e-15
+        )
+        meshing["spanwise_spacing"] = "cosine"
+        npt.assert_allclose(
+            mba._span_stations(0.15, meshing),
+            0.15 * (1.0 - np.cos(np.pi * np.arange(9) / 8)) / 2.0,
+            atol=1e-15,
+        )
+
+
+class TestCadShapes(unittest.TestCase):
+    """This is a class with functions to test build_multibody_airplane's CAD shapes:
+
+    each wing sliced from its plate in its root frame, and the tail's surfaces measured
+    from theirs (see multibody_airplane_fixtures.load_cad_robot_fixture).
+    """
+
+    robot: Any
+    built: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Load the CAD robot and build its Airplane once."""
+        cls.robot = fixtures.load_cad_robot_fixture()
+        cls.built = mba.build_multibody_airplane(
+            cls.robot, fixtures.cad_aerodynamics_fixture(), flap_angles_deg=[10.0]
+        )
+
+    def _wing(self, name: str) -> Any:
+        """Returns the built Airplane's Wing of a name."""
+        return next(wing for wing in self.built.airplane.wings if wing.name == name)
+
+    def test_each_wing_traces_its_plate(self) -> None:
+        """Test that each wing's sections trace its plate: stations at every panel width
+        (uniformly), a straight leading edge, and the chord tapering from the root's to
+        the tip's."""
+        for wing in self.built.airplane.wings[:2]:
+            with self.subTest(wing=wing.name):
+                sections = wing.wing_cross_sections
+                stations = _station_ys(sections)
+                npt.assert_allclose(
+                    stations, np.linspace(0.0, fixtures.PLATE_SPAN_M, 9), atol=1e-9
+                )
+                # Straight to MuJoCo's single precision mesh vertices.
+                npt.assert_allclose(
+                    [section.Lp_Wcsp_Lpp[0] for section in sections], 0.0, atol=1e-7
+                )
+                # Each station's chord, at the probe a hundredth of a millimeter inside
+                # the root and the tip.
+                probes = np.clip(stations, 1e-5, fixtures.PLATE_SPAN_M - 1e-5)
+                expected = fixtures.PLATE_ROOT_CHORD_M + (
+                    fixtures.PLATE_TIP_CHORD_M - fixtures.PLATE_ROOT_CHORD_M
+                ) * (probes / fixtures.PLATE_SPAN_M)
+                npt.assert_allclose(
+                    [section.chord for section in sections], expected, atol=1e-6
+                )
+                self.assertEqual(wing.angles_Gs_to_Wn_ixyz[0], 10.0)
+
+    def test_each_side_is_its_own_wing_on_its_root(self) -> None:
+        """Test that the right wing is a plain Wing on its root frame and the left one a
+        mirror only Wing at its root's reflection across the centerline, each on its own
+        root body, the right first."""
+        drive = self.robot.drives[0]
+        roots = {
+            key: _root_G(self.robot, site)
+            for key, site in drive.wing_root_sites.items()
+        }
+        right_key = max(roots, key=lambda key: roots[key][1])
+        left_key = min(roots, key=lambda key: roots[key][1])
+        right, left = self.built.airplane.wings[:2]
+        self.assertFalse(right.mirror_only)
+        self.assertTrue(left.mirror_only)
+        center_y = 0.5 * (roots[right_key][1] + roots[left_key][1])
+        reflected = roots[left_key].copy()
+        reflected[1] = 2.0 * center_y - reflected[1]
+        # To MuJoCo's single precision mesh vertices, which the root's slice reads.
+        npt.assert_allclose(right.Ler_Gs_Cgs, roots[right_key], atol=1e-7)
+        npt.assert_allclose(left.Ler_Gs_Cgs, reflected, atol=1e-7)
+        self.assertEqual(
+            self.built.wing_bodies[:2],
+            (drive.wing_root_bodies[right_key], drive.wing_root_bodies[left_key]),
+        )
+        self.assertEqual(self.built.drive_wing_indices, ((0, 1),))
+
+    def test_cosine_spacing_over_the_whole_span(self) -> None:
+        """Test that cosine spacing puts each wing's stations on a cosine over its
+        span."""
+        built = mba.build_multibody_airplane(
+            self.robot, fixtures.cad_aerodynamics_fixture(spanwise_spacing="cosine")
+        )
+        expected = (
+            fixtures.PLATE_SPAN_M * (1.0 - np.cos(np.pi * np.arange(9) / 8)) / 2.0
+        )
+        npt.assert_allclose(
+            _station_ys(built.airplane.wings[0].wing_cross_sections),
+            expected.tolist(),
+            atol=1e-9,
+        )
+
+    def test_tail_surfaces_are_turned_as_built(self) -> None:
+        """Test that each tail surface's wing axes are turned as its plate is: the fins
+        and ruddervators by the anhedral about x (raising the tip is positive, so down
+        is negative), each ruddervator by its deflection about its hinge, and the
+        vertical fin 90 deg up."""
+        anhedral = fixtures.TAIL_ANHEDRAL_DEG
+        deflection = fixtures.RUDDERVATOR_DEFLECTION_DEG
+        for name, expected in (
+            ("Right Fin", (-anhedral, 0.0)),
+            ("Left Fin", (-anhedral, 0.0)),
+            ("Right Ruddervator", (-anhedral, deflection)),
+            ("Left Ruddervator", (-anhedral, deflection)),
+            ("Vertical Fin", (90.0, 0.0)),
+        ):
+            with self.subTest(surface=name):
+                npt.assert_allclose(
+                    self._wing(name).angles_Gs_to_Wn_ixyz[:2], expected, atol=1e-5
+                )
+
+    def test_tail_surfaces_sit_on_their_plates(self) -> None:
+        """Test that each right or vertical surface's leading edge root is its plate's,
+        each left one is its plate's reflected across the fins' centerline (so the
+        mirrored fixture's left surface lands on the right one), and every tail Wing is
+        on the base body."""
+        corners = fixtures.tail_corners_fixture()
+        cgP1 = self.robot.cgP1_world_worldOrigin
+        # The plates' thickness puts the measured root on one of its faces, up to half
+        # the thickness from the plate's middle.
+        tolerance = fixtures.TAIL_THICKNESS_M
+        for name, body in (
+            ("Right Fin", "right_fin"),
+            ("Right Ruddervator", "right_ruddervator"),
+            ("Vertical Fin", "vertical_fin"),
+        ):
+            with self.subTest(surface=name):
+                npt.assert_allclose(
+                    self._wing(name).Ler_Gs_Cgs,
+                    _WORLD_TO_G @ (corners[body][0] - cgP1),
+                    atol=tolerance,
+                )
+        for left, right in (
+            ("Left Fin", "Right Fin"),
+            ("Left Ruddervator", "Right Ruddervator"),
+        ):
+            with self.subTest(surface=left):
+                self.assertTrue(self._wing(left).mirror_only)
+                npt.assert_allclose(
+                    self._wing(left).Ler_Gs_Cgs,
+                    self._wing(right).Ler_Gs_Cgs,
+                    atol=2.0 * tolerance,
+                )
+        self.assertEqual(self.built.wing_bodies[2:], (None,) * 5)
+
+    def test_tail_chords_and_panels(self) -> None:
+        """Test that each tail surface's chord is its plate's and its panels follow its
+        meshing block (the span over 10 mm, 2 chordwise)."""
+        for name, chord, span in (
+            ("Right Fin", fixtures.FIN_CHORD_M, fixtures.FIN_SPAN_M),
+            ("Right Ruddervator", fixtures.RUDDERVATOR_CHORD_M, fixtures.FIN_SPAN_M),
+            (
+                "Vertical Fin",
+                fixtures.VERTICAL_FIN_CHORD_M,
+                fixtures.VERTICAL_FIN_SPAN_M,
+            ),
+        ):
+            with self.subTest(surface=name):
+                wing = self._wing(name)
+                npt.assert_allclose(
+                    [section.chord for section in wing.wing_cross_sections],
+                    chord,
+                    atol=1e-4,
+                )
+                self.assertEqual(wing.panels.shape, (2, round(span / 0.01)))
+
+    def test_a_wing_without_meshes_raises(self) -> None:
+        """Test that a CAD shape on a robot whose wing parts have no meshes raises a
+        ValueError."""
+        robot = fixtures.load_mirrored_robot_fixture()
+        aerodynamics = fixtures.cad_aerodynamics_fixture()
+        del aerodynamics["surfaces"]
+        with self.assertRaises(ValueError):
+            mba.build_multibody_airplane(robot, aerodynamics)
+
+    def test_bad_surfaces_raise(self) -> None:
+        """Test that a cad drive wings entry without an airfoil, a surface hinged to one
+        listed after it, a centerline that doesn't name two surfaces, or a surface the
+        robot's overlay doesn't name raises a ValueError."""
+        no_airfoil = fixtures.cad_aerodynamics_fixture()
+        del no_airfoil["drive_wings"][0]["airfoil"]
+        hinged_first = fixtures.cad_aerodynamics_fixture()
+        surfaces = hinged_first["surfaces"]
+        surfaces[0], surfaces[1] = surfaces[1], surfaces[0]
+        bad_centerline = fixtures.cad_aerodynamics_fixture()
+        bad_centerline["centerline_surfaces"] = ["Right Fin"]
+        unnamed = fixtures.cad_aerodynamics_fixture()
+        unnamed["surfaces"][4]["name"] = "Ventral Fin"
+        for index, aerodynamics in enumerate(
+            (no_airfoil, hinged_first, bad_centerline, unnamed)
+        ):
+            with self.subTest(case=index):
+                with self.assertRaises(ValueError):
+                    mba.build_multibody_airplane(self.robot, aerodynamics)
+
+
+class TestCadWingInboardOfItsPivot(unittest.TestCase):
+    """This is a class with functions to test a CAD wing whose membrane reaches inboard
+    of its pivot: its Wing starts at the membrane's inboard edge (no nearer the
+    centerline than the gap) and flaps about its hinge through its rotation point."""
+
+    INBOARD_M = 0.01
+
+    robot: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Load the CAD robot with a 10 mm membrane tab inboard of each pivot."""
+        cls.robot = fixtures.load_cad_robot_fixture(membrane_inboard_m=cls.INBOARD_M)
+
+    def _aerodynamics(self, **entry_changes: Any) -> dict[str, Any]:
+        """The CAD robot's aerodynamics without the tail, with its drive wings entry's
+        keys replaced."""
+        aerodynamics = fixtures.cad_aerodynamics_fixture()
+        del aerodynamics["surfaces"]
+        aerodynamics["drive_wings"][0].update(entry_changes)
+        return aerodynamics
+
+    def _span_G(self, key: str) -> np.ndarray:
+        """A wing's root frame's y axis (its span, outboard) in geometry axes, with the
+        wings level."""
+        model = self.robot.model
+        data = mujoco.MjData(model)
+        for drive in self.robot.drives:
+            data.qpos[drive.joints.qpos_indices] = drive.joints.joint_angles(
+                drive.level_gearbox_crank_joint_angle_rad
+            )
+        mujoco.mj_kinematics(model, data)
+        site = model.site(self.robot.drives[0].wing_root_sites[key]).id
+        return np.asarray(
+            _WORLD_TO_G @ data.site_xmat[site].reshape(3, 3)[:, 1], dtype=float
+        )
+
+    def _span_offset(self, built: Any, index: int, key: str) -> float:
+        """A Wing's rotation point offset's part along its span (outboard), which is how
+        far inboard of its pivot it starts."""
+        span_G = self._span_G(key)
+        if index == 1:
+            # The left Wing is given as its reflection.
+            span_G[1] = -span_G[1]
+        return float(built.rotation_point_offsets[index] @ span_G)
+
+    def test_starts_at_the_membranes_inboard_edge(self) -> None:
+        """Test that each Wing starts 10 mm inboard of its pivot, where its membrane
+        does (the gap's limit is farther in), that its rotation point (its level root
+        plus its offset) is its pivot, and that its first station's chord is the
+        tab's."""
+        built = mba.build_multibody_airplane(self.robot, self._aerodynamics())
+        movement = built.airplane_movement()
+        drive = self.robot.drives[0]
+        center_y = float(built.symmetryPoint_G_Cg[1])
+        for index, key in enumerate(("mirrored_wing", "wing")):
+            with self.subTest(wing=key):
+                self.assertAlmostEqual(
+                    self._span_offset(built, index, key), self.INBOARD_M, places=6
+                )
+                pivot = _root_G(self.robot, drive.wing_root_sites[key])
+                if index == 1:
+                    pivot[1] = 2.0 * center_y - pivot[1]
+                level_root = movement.wing_movements[index].base_wing.Ler_Gs_Cgs
+                npt.assert_allclose(
+                    level_root + built.rotation_point_offsets[index], pivot, atol=1e-6
+                )
+        # The tab's root chord: from its slanted edge (40 mm aft at the tab's inboard
+        # edge, moving forward 4 mm per mm outboard) to the trailing edge, cut a
+        # hundredth of a millimeter inside the edge.
+        slanted_edge = 0.04 - 0.04 * 1e-5 / self.INBOARD_M
+        npt.assert_allclose(
+            built.airplane.wings[0].wing_cross_sections[0].chord,
+            fixtures.PLATE_ROOT_CHORD_M - slanted_edge,
+            atol=1e-6,
+        )
+
+    def test_a_larger_gap_stops_the_wing_short(self) -> None:
+        """Test that a centerline gap larger than the tab leaves puts each Wing's root
+        that far from the centerline: with 4 mm of the 10 mm tab left, the Wing starts 4
+        mm inboard of its pivot."""
+        built = mba.build_multibody_airplane(self.robot, self._aerodynamics())
+        drive = self.robot.drives[0]
+        root = _root_G(self.robot, drive.wing_root_sites["mirrored_wing"])
+        center_y = float(built.symmetryPoint_G_Cg[1])
+        # The pivot's distance from the centerline along the right wing's span.
+        pivot_distance = abs((root[1] - center_y) / self._span_G("mirrored_wing")[1])
+        short = mba.build_multibody_airplane(
+            self.robot, self._aerodynamics(centerline_gap_m=pivot_distance - 0.004)
+        )
+        self.assertAlmostEqual(
+            self._span_offset(short, 0, "mirrored_wing"), 0.004, places=6
+        )
+
+    def test_flaps_about_its_hinge(self) -> None:
+        """Test that, built at each drive flap angle, each Wing's rotation point is on
+        its robot wing's hinge and its leading edge root in its root frame's plane
+        (RobotLoads' geometry check), and its movement takes the same rotation point and
+        starts level."""
+        aerodynamics = self._aerodynamics()
+        built = mba.build_multibody_airplane(self.robot, aerodynamics)
+        loads = _robot_loads.RobotLoads(self.robot, list(built.wing_bodies))
+        dynamics = _robot_dynamics.RobotDynamics(self.robot)
+        drive = self.robot.drives[0]
+        for angle_rad in np.linspace(-np.pi, np.pi, 5, endpoint=False):
+            with self.subTest(angle_deg=np.rad2deg(angle_rad)):
+                flap = float(np.rad2deg(drive.joints.flap_angle_rad(float(angle_rad))))
+                flapped = mba.build_multibody_airplane(
+                    self.robot, aerodynamics, flap_angles_deg=[flap]
+                )
+                dynamics.set_state(
+                    np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+                    np.zeros(6),
+                    [float(angle_rad)],
+                    [0.0],
+                )
+                for index, wing in enumerate(flapped.airplane.wings):
+                    T, rotation_point, flap_axis = _robot_loads.ptera_wing_root(
+                        wing, flapped.rotation_point_offsets[index]
+                    )
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        errors = loads.check_wing_geometry(
+                            dynamics.data, index, T, rotation_point, flap_axis
+                        )
+                    self.assertLess(errors.rotation_point_distance_m, 1e-6)
+                    self.assertLess(errors.ler_distance_m, 1e-6)
+                    self.assertLess(errors.flap_axis_angle_deg, 1e-6)
+        movement = built.airplane_movement()
+        for index, wing_movement in enumerate(movement.wing_movements):
+            npt.assert_allclose(
+                wing_movement.rotationPointOffset_Gs_Ler,
+                built.rotation_point_offsets[index],
+            )
+            npt.assert_allclose(wing_movement.base_wing.angles_Gs_to_Wn_ixyz, 0.0)
+
+    def test_rejects_a_bad_gap(self) -> None:
+        """Test that a centerline gap that isn't a positive number raises."""
+        for gap in (0.0, -0.001, True, "5 mm"):
+            with self.subTest(gap=gap):
+                with self.assertRaises(ValueError):
+                    mba.build_multibody_airplane(
+                        self.robot, self._aerodynamics(centerline_gap_m=gap)
+                    )
 
 
 if __name__ == "__main__":

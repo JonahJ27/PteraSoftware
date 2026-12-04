@@ -49,32 +49,44 @@ body (it marks which way along the motor's axis the output is), and "direction" 
 the rotor turns the same way as the gearbox crank in the flap plane, or -1 if not.
 
 A drive's optional "wings" list gives each wing's masses, one entry per wing it flaps.
-"joint" is "wing" or "mirrored_wing", which wing it is. "parameters_path" is the wing's
-mass and springs file (for example faav_small_wing_mujoco.json), with each part's mass
-and flap inertia. "root_body" is the CAD body that carries the wing's root frame (and
-its aerodynamic loads). The root frame's origin is the wing's leading edge root, its x
-axis points aft, and its y axis points along the span, outboard (the Ptera Software
-Wing's wing axes' x and y axes), which the loader checks with the wings level. It is the
-MuJoCo site ptera_<drive>_<joint>_root. Its origin is the root body's origin moved by
-the optional "root_offset_m" (the position of the root frame's origin relative to the
-root body's origin, in the root body's axes, zeros by default). Its axes are given by
-the optional "root_angles_izyx_deg" (the angles describing the orientation of the root
-frame's axes relative to the root body's axes, intrinsic zy'x"), best stated from a CAD
-part whose frame is exact (the FAAV's sleeves). They are cross checked against the axes
-derived from the wing's parts: y along the leading edge part's length (its least inertia
-axis) and x perpendicular to it in the membrane's plane (the membrane's greatest inertia
-axis is the plane's normal). A difference over 1 deg warns, since the derived axes are
-biased by the parts' fittings (0.24 deg on the FAAV). Without the angles, the derived
-axes are used, and each must then be clearly separated from the part's other principal
-axes. "leading_edge" and "membrane" each name the part's CAD "body" and its
-"mass_source": "cad" keeps the CAD's mass and inertia, and "cad_shape" keeps the CAD's
-shape and center of mass with the parameter file's mass (the inertia scaled with it). A
-"mass_kg" or "flap_inertia_kg_m2" of NaN in the parameter file (JSON's NaN token, which
-Python's json module reads) means the file gives none. That is allowed with "cad", which
-doesn't use the file's mass, and is reported as not given, but a NaN "mass_kg" with
-"cad_shape" raises a ValueError, since there is no mass to scale to. Every load warns
-with a report of each part's CAD and parameter file masses and inertias about the hinge,
-and the motor's split.
+"joint" is "wing" or "mirrored_wing", which wing it is. Each part's mass and flap
+inertia are in the overlay's "wings_path" file (the robot's wings file, for example
+faav_mujoco_wings.json, required when a drive has wings): its "drive_wings" list has one
+entry per drive, in the drives' order, whose "leading_edge" and "membrane" blocks each
+give a "mass_kg" and a "flap_inertia_kg_m2" for every wing the drive flaps (the same
+file gives multibody_airplane each drive's wing shape and meshing). "root_body" is the
+CAD body that carries the wing's root frame (and its aerodynamic loads). The root
+frame's origin is the wing's leading edge root, its x axis points aft, and its y axis
+points along the span, outboard (the Ptera Software Wing's wing axes' x and y axes),
+which the loader checks with the wings level. It is the MuJoCo site
+ptera_<drive>_<joint>_root. Its origin is the root body's origin moved by the optional
+"root_offset_m" (the position of the root frame's origin relative to the root body's
+origin, in the root body's axes, zeros by default). Its axes are given by the optional
+"root_angles_izyx_deg" (the angles describing the orientation of the root frame's axes
+relative to the root body's axes, intrinsic zy'x"), best stated from a CAD part whose
+frame is exact (the FAAV's sleeves). They are cross checked against the axes derived
+from the wing's parts: y along the leading edge part's length (its least inertia axis)
+and x perpendicular to it in the membrane's plane (the membrane's greatest inertia axis
+is the plane's normal). A difference over 1 deg warns, since the derived axes are biased
+by the parts' fittings (0.24 deg on the FAAV). Without the angles, the derived axes are
+used, and each must then be clearly separated from the part's other principal axes.
+"leading_edge" and "membrane" each name the part's CAD "body" and its "mass_source"
+(RobotDrive.wing_part_bodies keeps each wing's two bodies, which multibody_airplane
+slices the wing's shape from): "cad" keeps the CAD's mass and inertia, and "cad_shape"
+keeps the CAD's shape and center of mass with the parameter file's mass (the inertia
+scaled with it). A "mass_kg" or "flap_inertia_kg_m2" of NaN in the parameter file
+(JSON's NaN token, which Python's json module reads) means the file gives none. That is
+allowed with "cad", which doesn't use the file's mass, and is reported as not given, but
+a NaN "mass_kg" with "cad_shape" raises a ValueError, since there is no mass to scale
+to. Every load warns with a report of each part's CAD and parameter file masses and
+inertias about the hinge, and the motor's split.
+
+The overlay's optional "surfaces" list names the robot's CAD surfaces (a tail's): each
+entry's "name" (which the robot's wings file refers to it by) and its CAD "bodies",
+which multibody_airplane.cad_surface_wings measures its Wing from
+(RobotDescription.surface_bodies). So the overlay holds every CAD body name the robot
+model uses, and a CAD re-export changes only the overlay. A missing body or a repeated
+name raises a ValueError.
 
 The overlay's optional "sensors_path" entry is the robot's sensors file (for example
 faav_sensors.json), which places its sensors. Its "sensors" list has one entry per
@@ -1113,11 +1125,47 @@ def _kg_m2(inertia_kg_m2: float) -> str:
     return "no inertia" if np.isnan(inertia_kg_m2) else f"{inertia_kg_m2:.4e} kg*m^2"
 
 
+def _surface_bodies(
+    spec: mujoco.MjSpec, overlay: dict[str, Any], where: str
+) -> dict[str, tuple[str, ...]]:
+    """Returns the overlay's CAD surfaces: each one's name and its CAD bodies, checked.
+
+    It exists so every CAD body name is in the overlay: a robot's fixed surfaces (a
+    tail's) are named here, by surfaces the robot's wings file refers to by name, so a
+    CAD re-export changes only the overlay.
+
+    :param spec: The model specification.
+    :param overlay: The overlay.
+    :param where: Where the overlay came from, for error messages.
+    :return: Each surface's bodies, by its name, in the overlay's order.
+    """
+    entries = overlay.get("surfaces", [])
+    if not isinstance(entries, list):
+        raise ValueError(f'{where}\'s "surfaces" must be a list.')
+    surfaces: dict[str, tuple[str, ...]] = {}
+    for index, entry in enumerate(entries):
+        entry_where = f"{where}'s surface {index}"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{entry_where} must be a JSON object.")
+        name = str(_require(entry, "name", str, entry_where))
+        if name in surfaces:
+            raise ValueError(f'{where} names the surface "{name}" twice.')
+        bodies = _require(entry, "bodies", list, entry_where)
+        if not bodies or not all(isinstance(body, str) for body in bodies):
+            raise ValueError(f'{entry_where}\'s "bodies" must be a list of body names.')
+        for body in bodies:
+            if spec.body(body) is None:
+                raise ValueError(f'The CAD export has no body named "{body}".')
+        surfaces[name] = tuple(bodies)
+    return surfaces
+
+
 def _set_wing_masses(
     spec: mujoco.MjSpec,
     wing_entry: dict[str, Any],
     hinge_joint: str,
-    folder: Path,
+    parameters: dict[str, Any],
+    parameters_where: str,
     entry_where: str,
 ) -> tuple[str, list[str]]:
     """Sets a wing's two parts' masses from their sources, and reports them against the
@@ -1134,15 +1182,13 @@ def _set_wing_masses(
     :param spec: The MjSpec, changed in place.
     :param wing_entry: The overlay drive's wing block.
     :param hinge_joint: The wing's hinge, about which the inertias are reported.
-    :param folder: The overlay's folder, for the wing parameter file's path.
+    :param parameters: The wing's drive's entry in the wings file's "drive_wings", with
+        its parts' masses and flap inertias.
+    :param parameters_where: Where that entry came from, for error messages.
     :param entry_where: Where the wing came from, for error messages.
     :return: A tuple of the wing's root body's name (the body its root frame is on) and
         the report's lines.
     """
-    # Read the wing parameter file, whose path is relative to the overlay's folder.
-    parameters_path = folder / _require(wing_entry, "parameters_path", str, entry_where)
-    parameters = _read_json(parameters_path, "wing parameter file")
-
     # The wing's root body, which carries its root frame (see _add_wing_root_site). It
     # must exist in the CAD.
     root_body = str(_require(wing_entry, "root_body", str, entry_where))
@@ -1177,10 +1223,8 @@ def _set_wing_masses(
 
         # Read the parameter file's mass and flap inertia for this part. Each is a
         # positive number, or NaN for not given.
-        file_part = _require(
-            parameters, part, dict, f"The wing parameter file {parameters_path}"
-        )
-        file_where = f"{parameters_path}'s {part}"
+        file_part = _require(parameters, part, dict, parameters_where)
+        file_where = f"{parameters_where}'s {part}"
         file_mass = _positive_or_nan(file_part, "mass_kg", file_where)
         file_inertia = _positive_or_nan(file_part, "flap_inertia_kg_m2", file_where)
 
@@ -2136,6 +2180,7 @@ class RobotDrive:
         "_wing_root_sites",
         "_level_gearbox_crank_joint_angle_rad",
         "_rotor_joint",
+        "_wing_part_bodies",
     )
 
     def __init__(
@@ -2150,6 +2195,7 @@ class RobotDrive:
         wing_root_sites: dict[str, str],
         level_gearbox_crank_joint_angle_rad: float,
         rotor_joint: str | None,
+        wing_part_bodies: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         """The initialization method.
 
@@ -2169,6 +2215,9 @@ class RobotDrive:
             which the wings are level (flap angle zero) on the upstroke, in radians.
         :param rotor_joint: The name of the drive's rotor hinge, or None if it has no
             rotor block.
+        :param wing_part_bodies: For the same wings as wing_root_bodies, the names of
+            its leading edge's and its membrane's CAD bodies, the parts its shape is
+            measured from, or None for none. The default is None.
         :return: None
         """
         self._name = name
@@ -2183,6 +2232,10 @@ class RobotDrive:
             level_gearbox_crank_joint_angle_rad
         )
         self._rotor_joint = rotor_joint
+        self._wing_part_bodies = {
+            key: (str(leading_edge), str(membrane))
+            for key, (leading_edge, membrane) in (wing_part_bodies or {}).items()
+        }
 
     # --- Immutable: read only properties ---
     @property
@@ -2216,6 +2269,12 @@ class RobotDrive:
     @property
     def wing_root_sites(self) -> dict[str, str]:
         return dict(self._wing_root_sites)
+
+    @property
+    def wing_part_bodies(self) -> dict[str, tuple[str, str]]:
+        """For each wing with a wing block, the names of its leading edge's and its
+        membrane's CAD bodies (the parts its shape is measured from)."""
+        return dict(self._wing_part_bodies)
 
     @property
     def level_gearbox_crank_joint_angle_rad(self) -> float:
@@ -2550,6 +2609,7 @@ class RobotDescription:
         "_mass_report",
         "_cgP1_world_worldOrigin",
         "_sensors_path",
+        "_wings_path",
         "_sensors",
         "_sensor_report",
         "_datum_body",
@@ -2557,6 +2617,7 @@ class RobotDescription:
         "_angles_part_to_datum_izyx",
         "_cgP1_datum_datum",
         "_datum_report",
+        "_surface_bodies",
     )
 
     def __init__(self, overlay_path: str | Path) -> None:
@@ -2638,6 +2699,18 @@ class RobotDescription:
         # Where each wing's root frame's axes came from, by its drive's name and its
         # joint key, for the datum report.
         root_frame_sources: dict[tuple[str, str], str] = {}
+        # The wings file, whose "drive_wings" entries give each drive's wings' masses,
+        # if any drive has wings (its path is relative to the overlay's folder).
+        wings_path = None
+        wings_entries: list[Any] = []
+        if any(isinstance(entry, dict) and "wings" in entry for entry in drive_entries):
+            wings_path = folder / str(_require(overlay, "wings_path", str, where))
+            wings_entries = _require(
+                _read_json(wings_path, "wings file"),
+                "drive_wings",
+                list,
+                f"The wings file {wings_path}",
+            )
         for index, entry in enumerate(drive_entries):
             entry_where = f"{where}'s drive {index}"
             if not isinstance(entry, dict):
@@ -2699,6 +2772,7 @@ class RobotDescription:
             # The wings: each part's mass from its source, and each wing's root frame.
             wing_root_bodies = {}
             wing_root_sites = {}
+            wing_part_bodies = {}
             for wing_index, wing_entry in enumerate(entry.get("wings", [])):
                 wing_where = f"{entry_where}'s wing {wing_index}"
                 if not isinstance(wing_entry, dict):
@@ -2712,10 +2786,31 @@ class RobotDescription:
                         f'{wing_where}\'s "joint" must be "wing" or "mirrored_wing" (one '
                         f'of the drive\'s joints), got "{joint_key}".'
                     )
+                # The drive's entry in the wings file, the same for each of its
+                # wings.
+                parameters_where = f'{wings_path}\'s "drive_wings" entry {index}'
+                if index >= len(wings_entries) or not isinstance(
+                    wings_entries[index], dict
+                ):
+                    raise ValueError(
+                        f"{parameters_where} is missing: the wings file needs one entry "
+                        "per drive, in the overlay's drive order."
+                    )
                 root_body, wing_report = _set_wing_masses(
-                    spec, wing_entry, joints[joint_key], folder, wing_where
+                    spec,
+                    wing_entry,
+                    joints[joint_key],
+                    wings_entries[index],
+                    parameters_where,
+                    wing_where,
                 )
                 wing_root_bodies[joint_key] = root_body
+                # The wing's parts' bodies, which multibody_airplane measures its shape
+                # from.
+                wing_part_bodies[joint_key] = (
+                    str(wing_entry["leading_edge"]["body"]),
+                    str(wing_entry["membrane"]["body"]),
+                )
                 # The wing's outboard direction: the drive's side's, or the other side's
                 # for its mirrored wing.
                 outboard_world = _OUTBOARD_DIRECTIONS[side].copy()
@@ -2746,8 +2841,14 @@ class RobotDescription:
                     rotor_direction,
                     wing_root_bodies,
                     wing_root_sites,
+                    wing_part_bodies,
                 )
             )
+
+        # The CAD surfaces (a tail's, for one): each one's name and its CAD bodies,
+        # which multibody_airplane measures a Wing from, so every CAD body name is in
+        # the overlay.
+        surface_bodies = _surface_bodies(spec, overlay, where)
 
         # The sensors, if the overlay has a sensors file.
         sensors_path = None
@@ -2781,6 +2882,7 @@ class RobotDescription:
             rotor_direction,
             wing_root_bodies,
             wing_root_sites,
+            wing_part_bodies,
         ) in drive_inputs:
             drive_joints = _mujoco_crank_linkage_joints.MuJoCoCrankLinkageJoints(
                 model,
@@ -2807,6 +2909,7 @@ class RobotDescription:
                     wing_root_sites,
                     _level_joint_angle_rad(drive_joints),
                     rotor_joint,
+                    wing_part_bodies,
                 )
             )
 
@@ -2991,8 +3094,10 @@ class RobotDescription:
         self._cgP1_world_worldOrigin = np.asarray(cgP1_world_worldOrigin, dtype=float)
         self._cgP1_world_worldOrigin.flags.writeable = False
         self._sensors_path = sensors_path
+        self._wings_path = wings_path
         self._sensors = tuple(sensors)
         self._sensor_report = tuple(sensor_report)
+        self._surface_bodies = dict(surface_bodies)
         self._datum_body = datum_body
         self._datumOrigin_part_partOrigin = np.array(
             datumOrigin_part_partOrigin, dtype=float
@@ -3044,8 +3149,22 @@ class RobotDescription:
         return self._sensors_path
 
     @property
+    def wings_path(self) -> Path | None:
+        """The robot's wings file (the overlay's "wings_path"), or None if no drive has
+        wings: each drive's wings' masses, which the loader reads, and every Ptera
+        Software Wing's shape and meshing, which multibody_airplane reads."""
+        return self._wings_path
+
+    @property
     def sensors(self) -> tuple[RobotSensor, ...]:
         return self._sensors
+
+    @property
+    def surface_bodies(self) -> dict[str, tuple[str, ...]]:
+        """Each CAD surface's CAD bodies, by the surface's name (the overlay's
+        "surfaces"), which multibody_airplane.cad_surface_wings measures its Wing
+        from."""
+        return dict(self._surface_bodies)
 
     @property
     def datum_body(self) -> str:

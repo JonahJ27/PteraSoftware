@@ -319,7 +319,9 @@ def write_robot_folder_fixture(
         wing_file[part].update(changes)
     # json.dumps writes NaN and infinity as JSON's NaN and Infinity tokens, which
     # Python's json module reads back.
-    (folder / "wing.json").write_text(json.dumps(wing_file), encoding="utf-8")
+    (folder / "wings.json").write_text(
+        json.dumps({"drive_wings": [wing_file]}), encoding="utf-8"
+    )
     drive: dict[str, Any] = {
         "name": "flap",
         "side": "left",
@@ -343,7 +345,6 @@ def write_robot_folder_fixture(
         drive["wings"] = [
             {
                 "joint": "wing",
-                "parameters_path": "wing.json",
                 "root_body": "wing",
                 "leading_edge": {
                     "body": "wing_leading_edge",
@@ -365,6 +366,7 @@ def write_robot_folder_fixture(
         "removed_equalities": ["loop"],
         "welded_joints": ["tail_hinge"],
         "drives": [drive],
+        "wings_path": "wings.json",
     }
     if sensors is not None:
         (folder / "sensors.json").write_text(

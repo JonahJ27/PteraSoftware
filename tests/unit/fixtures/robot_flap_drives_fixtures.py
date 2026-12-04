@@ -187,20 +187,20 @@ def write_sided_robot_folder_fixture(
         ),
         encoding="utf-8",
     )
-    (folder / "wing.json").write_text(
-        json.dumps(
-            {
-                "leading_edge": {
-                    "mass_kg": base.FILE_LEADING_EDGE_MASS,
-                    "flap_inertia_kg_m2": base.FILE_LEADING_EDGE_FLAP_INERTIA,
-                },
-                "membrane": {
-                    "mass_kg": base.FILE_MEMBRANE_MASS,
-                    "flap_inertia_kg_m2": base.FILE_MEMBRANE_FLAP_INERTIA,
-                },
-            }
-        ),
-        encoding="utf-8",
+    # The wings file: one drive wings entry per drive, each with the same wing's
+    # masses.
+    wing = {
+        "leading_edge": {
+            "mass_kg": base.FILE_LEADING_EDGE_MASS,
+            "flap_inertia_kg_m2": base.FILE_LEADING_EDGE_FLAP_INERTIA,
+        },
+        "membrane": {
+            "mass_kg": base.FILE_MEMBRANE_MASS,
+            "flap_inertia_kg_m2": base.FILE_MEMBRANE_FLAP_INERTIA,
+        },
+    }
+    (folder / "wings.json").write_text(
+        json.dumps({"drive_wings": [wing for _ in sides]}), encoding="utf-8"
     )
     drives: list[dict[str, Any]] = []
     for side in sides:
@@ -224,7 +224,6 @@ def write_sided_robot_folder_fixture(
                 "wings": [
                     {
                         "joint": "wing",
-                        "parameters_path": "wing.json",
                         "root_body": f"wing_{side}",
                         "leading_edge": {
                             "body": f"wing_leading_edge_{side}",
@@ -246,6 +245,7 @@ def write_sided_robot_folder_fixture(
         "removed_equalities": [f"loop_{side}" for side in sides],
         "welded_joints": [],
         "drives": drives,
+        "wings_path": "wings.json",
     }
     overlay_path = folder / "overlay.json"
     overlay_path.write_text(json.dumps(overlay), encoding="utf-8")

@@ -386,17 +386,27 @@ class TestRobotLoadsGeometryCheck(_TwoDriveRobotTestCase):
 
     def test_planted_errors_are_measured(self) -> None:
         """Test that each planted error is measured at its size: the leading edge root
-        moved 2 mm, the wing axes turned 1 deg about their z axis, the rotation point
-        moved 3 mm off the hinge (and 5 mm along it, which isn't an error), and the flap
-        axis turned 2 deg (and reversed, which isn't an error)."""
+        moved 2 mm off the root frame's plane (and 50 mm along its x axis and 30 mm
+        along its y axis, in the plane, which isn't an error), the wing axes turned 1
+        deg about their z axis, the rotation point moved 3 mm off the hinge (and 5 mm
+        along it, which isn't an error), and the flap axis turned 2 deg (and reversed,
+        which isn't an error)."""
         loads = _robot_loads.RobotLoads(self.robot, self.WING_BODIES)
         T, rotationPoint_GP1_CgP1, flapAxis_GP1 = self._matching_wing(loads, 0)
         # A unit vector perpendicular to the flap axis.
         sideways_GP1 = np.cross(flapAxis_GP1, [0.0, 0.0, 1.0])
         sideways_GP1 /= np.linalg.norm(sideways_GP1)
+        # The matching Wing's x and y axes are the root frame's, in geometry axes, and
+        # the plane's unit normal.
+        xAxisRoot_GP1 = T[:3, 0] / np.linalg.norm(T[:3, 0])
+        yAxisRoot_GP1 = T[:3, 1] / np.linalg.norm(T[:3, 1])
+        normalRoot_GP1 = np.cross(xAxisRoot_GP1, yAxisRoot_GP1)
+        normalRoot_GP1 /= np.linalg.norm(normalRoot_GP1)
 
         moved = T.copy()
-        moved[:3, 3] += 0.002 * sideways_GP1
+        moved[:3, 3] += (
+            0.002 * normalRoot_GP1 + 0.05 * xAxisRoot_GP1 + 0.03 * yAxisRoot_GP1
+        )
         errors = loads.wing_geometry_errors(
             self.data, 0, moved, rotationPoint_GP1_CgP1, flapAxis_GP1
         )
