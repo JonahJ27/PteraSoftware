@@ -505,3 +505,64 @@ class TestFreeFlightSolverFinalTrialReuse(unittest.TestCase):
 
                 mock_full_solve.assert_called_once_with()
                 self.assertIsNone(self.solver._substep_final_trial)
+
+
+class TestFreeFlightSolverBoundSystemBreakdown(unittest.TestCase):
+    """This is a class with functions to test that a free flight run stops cleanly when
+    its bound ring vortex system becomes nearly singular."""
+
+    def test_condition_number_estimate(self) -> None:
+        """Test that the condition number estimate is 1 for the identity, the ratio of
+        the extreme scales for a diagonal matrix, and infinite for a singular one."""
+        estimate = ps.unsteady_ring_vortex_lattice_method._condition_number_estimate
+        for matrix, expected in (
+            (np.eye(4), 1.0),
+            (np.diag([1.0, 2.0, 1e-8]), 2e8),
+            (np.array([[1.0, 1.0], [1.0, 1.0]]), float("inf")),
+        ):
+            with self.subTest(expected=expected):
+                lu_and_pivots = (
+                    ps.unsteady_ring_vortex_lattice_method._lu_factor_quietly(matrix)
+                )
+                actual = estimate(lu_and_pivots, matrix)
+                if np.isinf(expected):
+                    self.assertTrue(np.isinf(actual))
+                else:
+                    self.assertAlmostEqual(actual / expected, 1.0, places=9)
+
+    def test_a_nearly_singular_system_stops_the_run(self) -> None:
+        """Test that a bound system past the breakdown condition number stops the run
+        with a BoundSystemBreakdownError naming its time step, and that on the array
+        path the completed time steps' loads are readable."""
+        module = ps.unsteady_ring_vortex_lattice_method
+        real_estimate = module._condition_number_estimate
+        calls = {"count": 0}
+
+        def estimate(lu_and_pivots: Any, matrix: np.ndarray) -> float:
+            # Healthy for the first few factorizations, then nearly singular.
+            calls["count"] += 1
+            if calls["count"] > 4:
+                return 1e7
+            return float(real_estimate(lu_and_pivots, matrix))
+
+        solver = solver_fixtures.make_free_flight_unsteady_ring_solver_fixture()
+        with patch.object(module, "_condition_number_estimate", estimate):
+            with self.assertRaises(ps.run_checks.BoundSystemBreakdownError) as caught:
+                solver.run(
+                    prescribed_wake=True,
+                    calculate_streamlines=False,
+                    show_progress=False,
+                    use_arrays=True,
+                )
+        message = str(caught.exception)
+        self.assertIn("broke down", message)
+        self.assertIn("condition number", message)
+        self.assertIn("angle of attack", message)
+        stopped_step = int(message.split("time step ")[1].split(" ")[0])
+        self.assertGreater(stopped_step, 0)
+        problem = solver.unsteady_problem
+        assert isinstance(problem, ps.problems.FreeFlightUnsteadyProblem)
+        for step in range(stopped_step):
+            with self.subTest(step=step):
+                airplane = problem.get_steady_problem(step).airplanes[0]
+                self.assertIsNotNone(airplane.forces_W)

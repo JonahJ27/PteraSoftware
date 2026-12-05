@@ -88,6 +88,7 @@ from .problems import (
     UnsteadyProblem,
     _CoupledUnsteadyProblem,
 )
+from .run_checks import RunChecks
 from .steady_horseshoe_vortex_lattice_method import (
     SteadyHorseshoeVortexLatticeMethodSolver,
 )
@@ -160,6 +161,7 @@ _CLASS_REGISTRY: dict[str, type] = {
     "FlapReference": FlapReference,
     "FlapDrive": FlapDrive,
     "Approximations": Approximations,
+    "RunChecks": RunChecks,
     "FlapDrivenAeroelasticWingMovement": FlapDrivenAeroelasticWingMovement,
     "FlapDrivenAeroelasticUnsteadyProblem": FlapDrivenAeroelasticUnsteadyProblem,
     "FreeFlightMovement": FreeFlightMovement,

@@ -296,6 +296,21 @@ This is allocated in `__init__` (the validation guard as `False`) and updated by
 
 `any_enabled` is a derived property recomputed on every access (no backing slot): `True` when any option differs from the exact behavior.
 
+## `RunChecks` Class (`run_checks.py`)
+
+`RunChecks` holds a free flight problem's operating range checks: for the angle of attack, the bound system's estimated condition number, and the strength growth (each time step's accepted largest bound ring vortex strength over the largest of every earlier time step), a warning threshold and a stop threshold, each a float or `None` (off). Every attribute is immutable (set in `__init__`, stored in a `_`-prefixed backing slot, exposed through a read-only property). The default instance has the measured thresholds: warnings at 25 deg, 1e4, and 3 times, and stops at 1e6 and 10 times (no angle of attack stop).
+
+| Attribute                  | Type            | Notes                                                       |
+|----------------------------|-----------------|-------------------------------------------------------------|
+| `warn_angle_of_attack_deg` | `float \| None` | In (0, 180] deg. Default 25.0                               |
+| `warn_condition_number`    | `float \| None` | Greater than 1. Default 1e4                                 |
+| `warn_strength_growth`     | `float \| None` | Greater than 1. Default 3.0                                 |
+| `stop_angle_of_attack_deg` | `float \| None` | As its warning, and at least it. Default `None`             |
+| `stop_condition_number`    | `float \| None` | As its warning, and at least it. Default 1e6                |
+| `stop_strength_growth`     | `float \| None` | As its warning, and at least it. Default 10.0               |
+
+The free flight problems (`FreeFlightUnsteadyProblem` and `FreeFlightAeroelasticUnsteadyProblem`, and through them their subclasses) hold it in a `_run_checks` slot (read-only `run_checks` property, `None` at construction stored as a default `RunChecks`), and four mutable history lists the solver appends each finished time step's values to: `run_check_angles_of_attack_deg`, `run_check_largest_strengths`, `run_check_strength_growths`, and `run_check_condition_numbers` (`None` where not measured). The run's private `_RunCheckMonitor` applies the thresholds.
+
 ## `CoreMovement` / `Movement` Class (`_core.py`, `movements/movement.py`)
 
 `Movement` extends `CoreMovement`. `CoreMovement` owns the shared slots (`airplane_movements`, `operating_point_movement`, `delta_time`, `num_steps`, `max_wake_rows`) and derived properties (`lcm_period`, `max_period`, `min_period`, `static`). `Movement` adds cycle/chord counting, wake sizing parameters, and batch pre-generation of `Airplane`s and `OperatingPoint`s.

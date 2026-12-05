@@ -483,6 +483,19 @@ def _span_stations(length_m: float, meshing: dict[str, Any]) -> np.ndarray:
 # membrane's own leading edge is the wing's.
 _ATTACHED_GAP_M = 3e-3
 
+# The narrowest strip the outline refinement can add, as a fraction of the meshing
+# block's spanwise panel width. A narrow strip is a long, thin ring vortex (a 2.5 mm
+# strip on the FAAV's 34 mm trailing edge panels has an aspect ratio of about 13), whose
+# collocation point sits close to its own long legs and its neighbors', so its row of
+# the bound system is dominated by a few large, nearly equal terms and its strength is
+# sensitive to anything nearby, such as a freshly shed wake row. The bound system is
+# then poorly conditioned (its solution amplifies small changes in its matrix or right
+# hand side). It was an eighth of the panel width, which on the FAAV made 2.5 mm strips
+# at the tip, and in a tumbling free flight their strengths grew 150 times over three
+# time steps before the run broke down. Half the panel width keeps every strip at least
+# half as wide as the panels around it.
+_NARROWEST_STRIP_FRACTION = 0.5
+
 
 def _wing_cut(
     leading_edge_triangles: np.ndarray,
@@ -555,14 +568,14 @@ def _cad_cross_sections(
 
     The outline is cut at the meshing block's spanwise stations (from start out to tip),
     with more stations where it bends if the block gives "outline_tolerance_m" (see
-    _refined_stations, no narrower than an eighth of the panel width), and each station
-    becomes a WingCrossSection one spanwise panel wide: its chord the cut's trailing
-    edge minus its leading edge (at least root_chord_m), and its leading edge's offset
-    from the previous station's in the surface's own axes (x along chord, aft, and y
-    along span). The root station's leading edge is returned, so the Wing's leading edge
-    root can be placed where the CAD's outline starts: on the chord's line through the
-    origin, which for a wing is its hinge's. The root and the tip are cut a hundredth of
-    a millimeter inside, where the plane would graze an edge.
+    _refined_stations, no narrower than _NARROWEST_STRIP_FRACTION of the panel width),
+    and each station becomes a WingCrossSection one spanwise panel wide: its chord the
+    cut's trailing edge minus its leading edge (at least root_chord_m), and its leading
+    edge's offset from the previous station's in the surface's own axes (x along chord,
+    aft, and y along span). The root station's leading edge is returned, so the Wing's
+    leading edge root can be placed where the CAD's outline starts: on the chord's line
+    through the origin, which for a wing is its hinge's. The root and the tip are cut a
+    hundredth of a millimeter inside, where the plane would graze an edge.
 
     :param cut_at: A function of a spanwise station (m from the origin) that returns the
         outline's leading and trailing edges there (m along the chord from the origin),
@@ -589,8 +602,9 @@ def _cad_cross_sections(
             start + _span_stations(tip - start, meshing),
             probed,
             None if tolerance is None else float(tolerance),
-            # No refined strip narrower than an eighth of the panel width.
-            0.125 * float(meshing["spanwise_panel_width_m"]),
+            # No refined strip narrower than _NARROWEST_STRIP_FRACTION of the panel
+            # width. It was an eighth (0.125), which made poorly conditioned strips.
+            _NARROWEST_STRIP_FRACTION * float(meshing["spanwise_panel_width_m"]),
         )
     )
     cuts = []
@@ -722,6 +736,10 @@ def cad_surface_wings(
     then by its chord's about its own y axis. A surface whose outboard points left is a
     mirror only Wing, given at its reflection across the plane midway between the two
     centerline_surfaces' roots (the tail's centerline, which needn't be the robot's).
+    Each surface starts no nearer that centerline than its entry's "centerline_gap_m" (5
+    mm by default, as the main wings' gap), measured across the centerline at its root,
+    so surfaces meeting there (an inverted V's fins) don't shed opposite root vortices
+    on top of each other. A surface in the centerline's plane starts at its root.
 
     :param robot: The RobotDescription.
     :param surfaces: The surfaces file's contents, or its path.
@@ -834,17 +852,37 @@ def cad_surface_wings(
             measurement["chord"],
             measurement["span"],
         )
+        # The span station the surface starts at: its root, unless that is nearer the
+        # tail's centerline than the entry's "centerline_gap_m" (_CENTERLINE_GAP_M by
+        # default), as the main wings' are. It exists because two surfaces meeting at
+        # the centerline (an inverted V's fins) shed opposite root vortices a fraction
+        # of a millimeter apart, which flung their wakes' root points (on the FAAV, the
+        # fins' roots were 0.77 mm apart and the right fin's newest root wake point
+        # moved at up to 5000 m/s). A surface in the centerline's plane (a vertical fin)
+        # has no sideways span, so it starts at its root.
+        gap = entry.get("centerline_gap_m", _CENTERLINE_GAP_M)
+        if isinstance(gap, bool) or not isinstance(gap, (int, float)) or gap <= 0:
+            raise ValueError(f'{name}\'s "centerline_gap_m" must be a positive number.')
+        # The root's distance from the centerline, and how fast the span moves away from
+        # it (both in geometry axes, m and m per m of span).
+        root_distance = abs(float(root_G[1]) - center_y)
+        sideways = abs(float(span_G[1]))
+        start = 0.0
+        if sideways > 1e-6 and root_distance < float(gap):
+            start = (float(gap) - root_distance) / sideways
         sections, root_leading_edge = _cad_cross_sections(
             lambda station: _slice_edges(triangles, origin, chord, span, station),
             float(np.max((triangles - origin) @ span)),
             meshing,
             str(entry["airfoil"]),
             name,
+            start=start,
         )
         # The measured root is the surface's most forward point at its root, so its root
         # station's leading edge is there to the slice's precision; place the Wing where
-        # the slice starts.
-        root_G = root_G + root_leading_edge * chord_G
+        # the slice starts (start along the span, then the station's leading edge along
+        # the chord).
+        root_G = root_G + start * span_G + root_leading_edge * chord_G
         wings.append(
             geometry.wing.Wing(
                 wing_cross_sections=sections,
@@ -1134,8 +1172,8 @@ def build_multibody_airplane(
                 wing_bodies.append(drive.wing_root_bodies[key])
             drive_wing_indices.append(list(range(first_index, len(wing_bodies))))
             continue
-        # An outline: the wing file the entry names (relative to the wings file),
-        # or its contents.
+        # An outline: the wing file the entry names (relative to the wings file), or its
+        # contents.
         wing_file = entry.get("wing_file")
         if isinstance(wing_file, str):
             wing_file = folder / wing_file

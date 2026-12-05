@@ -133,6 +133,7 @@ Requires Python 3.11, but active development is done in 3.14
     - `operating_point.py`: `OperatingPoint` class
     - `output.py`: Visualization and results processing
     - `problems.py`: `SteadyProblem` and `UnsteadyProblem` classes
+    - `run_checks.py`: `RunChecks` class, the thresholds at which a free flight run warns that it is outside the UVLM's normal operating range (`OperatingRangeWarning`) and stops because its solve has broken down (`RunStoppedError` and its subclasses), with each time step's checked values kept on the problem
     - `robot_description.py`: `RobotDescription`, `RobotDrive`, `RobotSensor`, and `RobotSensorNoise` classes, which load a robot's multibody MuJoCo model from its CAD export and Ptera Software's overlay (the exact linkages, the rotors, the wing masses, CgP1, the datum, and the sensors) and add the sensors' noise
     - `steady_horseshoe_vortex_lattice_method.py`: Steady horseshoe VLM solver
     - `steady_ring_vortex_lattice_method.py`: Steady ring VLM solver

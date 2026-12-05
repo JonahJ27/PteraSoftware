@@ -30,6 +30,7 @@ from . import (
 from . import approximations as approximations_mod
 from . import geometry, movements
 from . import operating_point as operating_point_mod
+from . import run_checks as run_checks_mod
 from .movements import aeroelastic_movement as aeroelastic_movement_mod
 from .movements import aeroelastic_wing_movement as aeroelastic_wing_movement_mod
 from .movements import free_flight_movement
@@ -178,6 +179,92 @@ def _attitude_from_increment(
         Rotation.from_rotvec(attitudeIncrement).as_matrix() @ R_reference_pas_E_to_BP1,
         dtype=float,
     )
+
+
+def _validate_run_checks(run_checks: object) -> run_checks_mod.RunChecks:
+    """Validates a free flight problem's run_checks parameter.
+
+    :param run_checks: The value to validate. It must be a RunChecks or None.
+    :return: The RunChecks, a default one (the measured thresholds) if run_checks was
+        None.
+    """
+    if run_checks is None:
+        return run_checks_mod.RunChecks()
+    if not isinstance(run_checks, run_checks_mod.RunChecks):
+        raise TypeError("run_checks must be a RunChecks or None.")
+    return run_checks
+
+
+def _advance_or_stop(
+    advance: Callable[[], _mujoco_model.MuJoCoState],
+    solver: object,
+    step: int,
+    iteration: int,
+    trial_operating_point: operating_point_mod.OperatingPoint,
+) -> _mujoco_model.MuJoCoState:
+    """Advances a free flight coupling's body, and stops the run with a
+    CouplingDivergedError if the dynamics fail or give a state that isn't finite.
+
+    It exists so a coupling that diverges (a breakdown's loads driving a trial's body
+    somewhere the dynamics can't follow) stops the run with a message naming where,
+    rather than with an error from deep in the dynamics, such as a motor model's
+    rejection of a NaN velocity (see run_checks.CouplingDivergedError).
+
+    :param advance: Advances the body and returns its state.
+    :param solver: The run's solver, for the time step's condition number.
+    :param step: The current time step (the coupling solves the next one).
+    :param iteration: The sub-iteration (0 for the seed step).
+    :param trial_operating_point: The OperatingPoint whose loads the body is advanced
+        under, for the message.
+    :return: The body's state.
+    """
+    cause: BaseException | None = None
+    try:
+        state = advance()
+    except run_checks_mod.RunStoppedError:
+        raise
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError) as error:
+        cause = error
+    else:
+        finite = all(
+            bool(np.all(np.isfinite(state[key])))
+            for key in (
+                "position_E_Eo",
+                "R_pas_E_to_BP1",
+                "velocity_E__E",
+                "omegas_BP1__E",
+            )
+        )
+        if finite:
+            return state
+    condition_numbers = getattr(solver, "_step_condition_numbers", {})
+    condition_number = condition_numbers.get(step + 1)
+    point = trial_operating_point
+    message = (
+        f"The free flight coupling of time step {step + 1} diverged at sub-iteration "
+        f"{iteration}: the body's dynamics "
+        + (
+            f"failed ({type(cause).__name__}: {cause})"
+            if cause is not None
+            else "gave a state that isn't finite"
+        )
+        + ", so the run stopped there. The trial's flight state: "
+        + run_checks_mod.flight_state_text(
+            point.vCg__E,
+            point.alpha,
+            point.beta,
+            point.angles_E_to_BP1_izyx,
+            point.omegas_BP1__E,
+        )
+        + (
+            ". The time step's largest bound system condition number so far: "
+            f"{condition_number:.3g}"
+            if condition_number is not None
+            else ""
+        )
+        + ". A breakdown of the UVLM's solve (see RunChecks) is the usual cause."
+    )
+    raise run_checks_mod.CouplingDivergedError(message) from cause
 
 
 def _first_relaxation_factor(
@@ -1093,6 +1180,11 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         "_mujoco_model",
         "_approximations",
         "_carried_relaxation_factor",
+        "_run_checks",
+        "run_check_angles_of_attack_deg",
+        "run_check_largest_strengths",
+        "run_check_strength_growths",
+        "run_check_condition_numbers",
     )
 
     def __init__(
@@ -1115,6 +1207,7 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         extra_xml: dict[str, str] | None = None,
         mujoco_assets: dict[str, bytes] | None = None,
         approximations: approximations_mod.Approximations | None = None,
+        run_checks: run_checks_mod.RunChecks | None = None,
     ) -> None:
         """The initialization method.
 
@@ -1187,6 +1280,11 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
             measured changes to the results (see the Approximations class), or None. If
             None, a default Approximations is used, which turns every approximation off,
             so the results are exactly the reference results. The default is None.
+        :param run_checks: A RunChecks holding the thresholds at which the run warns
+            that it is outside the UVLM's normal operating range and at which it stops
+            because its solve has broken down (see the RunChecks class), or None. If
+            None, a default RunChecks is used, with the measured thresholds. The default
+            is None.
         :return: None
         """
         if not isinstance(movement, free_flight_movement.FreeFlightMovement):
@@ -1311,6 +1409,17 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
         # one, and it stays None when adaptive_relaxation is off.
         self._carried_relaxation_factor: float | None = None
 
+        # These are the run's operating range checks (see the RunChecks class), and the
+        # histories the solver fills with each finished time step's checked values: the
+        # angle of attack (deg), the largest bound ring vortex strength (m^2/s), the
+        # strength growth over the largest of every earlier time step, and the bound
+        # system's estimated condition number (None where not measured).
+        self._run_checks = _validate_run_checks(run_checks)
+        self.run_check_angles_of_attack_deg: list[float] = []
+        self.run_check_largest_strengths: list[float] = []
+        self.run_check_strength_growths: list[float | None] = []
+        self.run_check_condition_numbers: list[float | None] = []
+
         # Validate the integrator name against the supported MuJoCo integrators. The
         # MuJoCoModel sets the validated name in the generated model XML's option
         # element, so the choice survives saving and loading.
@@ -1433,6 +1542,10 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
     @property
     def approximations(self) -> approximations_mod.Approximations:
         return self._approximations
+
+    @property
+    def run_checks(self) -> run_checks_mod.RunChecks:
+        return self._run_checks
 
     @property
     def external_loads_fn(
@@ -1998,7 +2111,14 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
             airplane_step=step,
         )
         trial_x = self._state_to_vector(
-            self._advance_body(snapshot_interval_loads), R_snapshot_pas_E_to_BP1
+            _advance_or_stop(
+                lambda: self._advance_body(snapshot_interval_loads),
+                solver,
+                step,
+                0,
+                current_operating_point,
+            ),
+            R_snapshot_pas_E_to_BP1,
         )
 
         # Changed for speed (opt in): the first update's relaxation factor used to
@@ -2039,7 +2159,14 @@ class FreeFlightUnsteadyProblem(_CoupledUnsteadyProblem):
             # Integrate the body from the snapshot under the trial load.
             self._mujoco_model.restore_state(snapshot)
             propagated_x = self._state_to_vector(
-                self._advance_body(interval_loads), R_snapshot_pas_E_to_BP1
+                _advance_or_stop(
+                    lambda: self._advance_body(interval_loads),
+                    solver,
+                    step,
+                    iteration + 1,
+                    trial_operating_point,
+                ),
+                R_snapshot_pas_E_to_BP1,
             )
 
             residual = propagated_x - trial_x
@@ -3470,6 +3597,11 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         "_mujoco_model",
         "_approximations",
         "_carried_relaxation_factor",
+        "_run_checks",
+        "run_check_angles_of_attack_deg",
+        "run_check_largest_strengths",
+        "run_check_strength_growths",
+        "run_check_condition_numbers",
     )
 
     def __init__(
@@ -3497,6 +3629,7 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         step_discards: int = 5,
         use_analytical_spring_solver: bool | np.bool = False,
         approximations: approximations_mod.Approximations | None = None,
+        run_checks: run_checks_mod.RunChecks | None = None,
     ) -> None:
         """The initialization method.
 
@@ -3580,6 +3713,11 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
             measured changes to the results (see the Approximations class), or None. If
             None, a default Approximations is used, which turns every approximation off,
             so the results are exactly the reference results. The default is None.
+        :param run_checks: A RunChecks holding the thresholds at which the run warns
+            that it is outside the UVLM's normal operating range and at which it stops
+            because its solve has broken down (see the RunChecks class), or None. If
+            None, a default RunChecks is used, with the measured thresholds. The default
+            is None.
         :return: None
         """
         if not isinstance(movement, free_flight_movement.FreeFlightAeroelasticMovement):
@@ -3691,6 +3829,17 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         # next when adaptive_relaxation is on. It is None until a time step has carried
         # one, and it stays None when adaptive_relaxation is off.
         self._carried_relaxation_factor: float | None = None
+
+        # These are the run's operating range checks (see the RunChecks class), and the
+        # histories the solver fills with each finished time step's checked values: the
+        # angle of attack (deg), the largest bound ring vortex strength (m^2/s), the
+        # strength growth over the largest of every earlier time step, and the bound
+        # system's estimated condition number (None where not measured).
+        self._run_checks = _validate_run_checks(run_checks)
+        self.run_check_angles_of_attack_deg: list[float] = []
+        self.run_check_largest_strengths: list[float] = []
+        self.run_check_strength_growths: list[float | None] = []
+        self.run_check_condition_numbers: list[float | None] = []
 
         # Validate the integrator name against the supported MuJoCo integrators. The
         # MuJoCoModel sets the validated name in the generated model XML's option
@@ -3814,6 +3963,10 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
     @property
     def approximations(self) -> approximations_mod.Approximations:
         return self._approximations
+
+    @property
+    def run_checks(self) -> run_checks_mod.RunChecks:
+        return self._run_checks
 
     @property
     def external_loads_fn(
@@ -4414,12 +4567,18 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
         # Seed the iteration with the loose step, S(x_n, l_n), evaluated from the
         # snapshot.
         trial_x = self._state_to_vector(
-            self._advance_body_under_loads(
-                current_operating_point,
-                current_airplane,
+            _advance_or_stop(
+                lambda: self._advance_body_under_loads(
+                    current_operating_point,
+                    current_airplane,
+                    step,
+                    loads=solver._current_step_loads if solver.use_arrays else None,
+                    airplane_step=step,
+                ),
+                solver,
                 step,
-                loads=solver._current_step_loads if solver.use_arrays else None,
-                airplane_step=step,
+                0,
+                current_operating_point,
             ),
             R_snapshot_pas_E_to_BP1,
         )
@@ -4454,12 +4613,18 @@ class FreeFlightAeroelasticUnsteadyProblem(AeroelasticUnsteadyProblem):
             # Integrate the body from the snapshot under the trial load.
             self._restore_body(snapshot)
             propagated_x = self._state_to_vector(
-                self._advance_body_under_loads(
-                    trial_operating_point,
-                    trial_airplane,
+                _advance_or_stop(
+                    lambda: self._advance_body_under_loads(
+                        trial_operating_point,
+                        trial_airplane,
+                        step,
+                        loads=solver._current_step_loads if solver.use_arrays else None,
+                        airplane_step=step + 1,
+                    ),
+                    solver,
                     step,
-                    loads=solver._current_step_loads if solver.use_arrays else None,
-                    airplane_step=step + 1,
+                    iteration + 1,
+                    trial_operating_point,
                 ),
                 R_snapshot_pas_E_to_BP1,
             )

@@ -12,6 +12,7 @@ from . import flap_driven_aeroelastic_unsteady_problem as flap_problem_mod
 from . import geometry
 from . import operating_point as operating_point_mod
 from . import problems
+from . import run_checks as run_checks_mod
 from .movements import free_flight_movement as free_flight_movement_mod
 
 
@@ -116,6 +117,7 @@ class FreeFlightFlapDrivenAeroelasticUnsteadyProblem(
         step_discards: int = 5,
         use_analytical_spring_solver: bool | np.bool = True,
         approximations: approximations_mod.Approximations | None = None,
+        run_checks: run_checks_mod.RunChecks | None = None,
     ) -> None:
         """The initialization method.
 
@@ -160,6 +162,8 @@ class FreeFlightFlapDrivenAeroelasticUnsteadyProblem(
             Can be a bool or a numpy bool. The default is True.
         :param approximations: See FreeFlightAeroelasticUnsteadyProblem. The default is
             None, which turns every approximation off.
+        :param run_checks: See FreeFlightAeroelasticUnsteadyProblem. The default is
+            None, which uses the measured thresholds.
         :return: None
         """
         if not isinstance(
@@ -189,6 +193,7 @@ class FreeFlightFlapDrivenAeroelasticUnsteadyProblem(
             step_discards=step_discards,
             use_analytical_spring_solver=use_analytical_spring_solver,
             approximations=approximations,
+            run_checks=run_checks,
         )
 
         # Seed the FlapDrives' histories from the first time step.

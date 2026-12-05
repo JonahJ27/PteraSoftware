@@ -30,6 +30,7 @@ from . import (
     geometry,
     operating_point,
     problems,
+    run_checks,
 )
 
 # The StepLoads field each Airplane load attribute is kept in, for the array path's
@@ -59,6 +60,27 @@ _LU_REFINEMENT_TOLERANCE = 1e-13
 # The most refinement passes before the solve factors its matrix afresh instead (none of
 # the FAAV example's solves needed more than 7).
 _LU_REFINEMENT_MAX_PASSES = 8
+
+
+def _condition_number_estimate(
+    lu_and_pivots: tuple[np.ndarray, np.ndarray], matrix: np.ndarray
+) -> float:
+    """Returns an estimate of a matrix's condition number in the 1-norm, from its LU
+    factorization.
+
+    It exists so the free flight solvers can tell when their bound system becomes nearly
+    singular (see run_checks.RunChecks) for little cost: LAPACK's dgecon estimates it
+    from the factors in O(N^2), against the factorization's O(N^3).
+
+    :param lu_and_pivots: The (lu, piv) tuple of the matrix's factorization.
+    :param matrix: The (N,N) ndarray of floats the factorization is of.
+    :return: The estimated condition number, or infinity for a singular matrix.
+    """
+    norm = float(np.linalg.norm(matrix, 1))
+    reciprocal, _ = scipy.linalg.lapack.dgecon(lu_and_pivots[0], norm, norm="1")
+    if reciprocal <= 0.0 or not np.isfinite(reciprocal):
+        return float("inf")
+    return float(1.0 / reciprocal)
 
 
 def _lu_factor_quietly(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -166,6 +188,10 @@ class UnsteadyRingVortexLatticeMethodSolver:
         "_last_step_geometry_build",
         "_wing_wing_influence_cache",
         "_lu_factors",
+        "_run_check_monitor",
+        "_step_condition_numbers",
+        "_largest_accepted_strength",
+        "_first_growth_step",
         "_mixed_precision_kernels",
         "_layout_plan",
         "_step_geometries",
@@ -347,6 +373,15 @@ class UnsteadyRingVortexLatticeMethodSolver:
         # same time step refine from it (see _calculate_vortex_strengths). Run scoped:
         # None at the start and end of a run.
         self._lu_factors: tuple[int, tuple[np.ndarray, np.ndarray]] | None = None
+
+        # The run's operating range checks (see run_checks.RunChecks), only for a
+        # problem that has them (the free flight problems): the monitor, each time
+        # step's largest estimated condition number over its solves, and the largest
+        # bound ring vortex strength of every finished time step.
+        self._run_check_monitor: run_checks._RunCheckMonitor | None = None
+        self._step_condition_numbers: dict[int, float] = {}
+        self._largest_accepted_strength = 0.0
+        self._first_growth_step = 0
 
         # Changed for speed: whether this run computes the collapsed ring vortex
         # velocities with the GPU's mixed precision kernel instead of the CPU's float64
@@ -723,6 +758,33 @@ class UnsteadyRingVortexLatticeMethodSolver:
         self._last_step_geometry_build = None
         self._lu_factors = None
 
+        # Set up the operating range checks, if the problem has them (the free flight
+        # problems): each time step's values go to the problem's run_check histories.
+        checks = getattr(self.unsteady_problem, "run_checks", None)
+        self._run_check_monitor = None
+        if checks is not None:
+            self._run_check_monitor = run_checks._RunCheckMonitor(
+                checks,
+                {
+                    name: getattr(self.unsteady_problem, name)
+                    for name in (
+                        "run_check_angles_of_attack_deg",
+                        "run_check_largest_strengths",
+                        "run_check_strength_growths",
+                        "run_check_condition_numbers",
+                    )
+                },
+            )
+        self._step_condition_numbers = {}
+        self._largest_accepted_strength = 0.0
+        # The strength growth is checked from the first free flight time step: the held
+        # phase's strengths set its scale (at the first time steps they can be tiny, for
+        # a wing starting level at no angle of attack, so a growth from them means
+        # nothing), and the breakdowns it is for happen in free flight.
+        self._first_growth_step = int(
+            getattr(self.unsteady_problem.movement, "prescribed_num_steps", 0)
+        )
+
         # Choose the ring vortex kernels for this run. Only the free flight problems
         # have Approximations, so every other problem uses the CPU kernels. Asking for
         # the GPU's libraries here, rather than at the first kernel call, makes a
@@ -814,77 +876,130 @@ class UnsteadyRingVortexLatticeMethodSolver:
             # approximate, relative computing time.
             bar.update(n=float(approx_times[0]))
 
-            # Iterate through the time steps.
-            for step in range(self.num_steps):
+            # Iterate through the time steps. A run check's stop (see
+            # run_checks.RunStoppedError) ends the run: on the array path the completed
+            # time steps' results are written onto their objects first, so they stay
+            # readable.
+            try:
+                for step in range(self.num_steps):
 
-                # Save attributes to hold the current step, Airplanes, and
-                # OperatingPoint, and freestream velocity (in the first Airplane's
-                # geometry axes, observed from the Earth frame).
-                self._current_step = step
+                    # Save attributes to hold the current step, Airplanes, and
+                    # OperatingPoint, and freestream velocity (in the first Airplane's
+                    # geometry axes, observed from the Earth frame).
+                    self._current_step = step
 
-                # Initialize this step's bound ring vortices. The default does an
-                # upfront init for all steps on step 0 and is a no-op thereafter.
-                # Coupled subclasses override this hook to init one step at a time.
-                self._initialize_step_vortices(step)
-                # Changed for the arrays rewrite: the array path reads only the time
-                # step's OperatingPoint, not its Airplanes, which it never builds or
-                # reads during the run (it reads what is fixed for the run from the
-                # first time step's Airplanes instead). The object path is unchanged.
-                if self._use_arrays:
-                    self.current_operating_point = self._operating_point_at(
-                        self._current_step
+                    # Initialize this step's bound ring vortices. The default does an
+                    # upfront init for all steps on step 0 and is a no-op thereafter.
+                    # Coupled subclasses override this hook to init one step at a time.
+                    self._initialize_step_vortices(step)
+                    # Changed for the arrays rewrite: the array path reads only the time
+                    # step's OperatingPoint, not its Airplanes, which it never builds or
+                    # reads during the run (it reads what is fixed for the run from the
+                    # first time step's Airplanes instead). The object path is
+                    # unchanged.
+                    if self._use_arrays:
+                        self.current_operating_point = self._operating_point_at(
+                            self._current_step
+                        )
+                        self._current_step_loads = None
+                    else:
+                        current_problem: problems.SteadyProblem = (
+                            self._get_steady_problem_at(self._current_step)
+                        )
+                        self.current_airplanes = current_problem.airplanes
+                        self.current_operating_point = current_problem.operating_point
+                    self._currentVInf_GP1__E = self.current_operating_point.vInf_GP1__E
+
+                    # Stop here if the time step's angle of attack is past the run
+                    # checks' stop limit (off by default).
+                    if self._run_check_monitor is not None:
+                        self._run_check_monitor.check_angle_of_attack(
+                            step, self.current_operating_point.alpha, self._flight_state
+                        )
+                    _logger.debug(
+                        _logging.indent()
+                        + "Beginning time step "
+                        + str(self._current_step)
+                        + " out of "
+                        + str(self.num_steps - 1)
                     )
-                    self._current_step_loads = None
-                else:
-                    current_problem: problems.SteadyProblem = (
-                        self._get_steady_problem_at(self._current_step)
+
+                    # Reinitialize the per step working arrays, collapse the geometry,
+                    # solve the bound ring vortex circulation, and (past the first
+                    # results step) calculate the loads for this time step.
+                    self._evaluate_step_aerodynamics()
+
+                    # Changed for the arrays rewrite: the array path keeps this time
+                    # step's official loads, before a coupled problem's trials overwrite
+                    # the solver's, and writes them onto the objects when the run ends.
+                    if self._use_arrays:
+                        assert self._step_loads_history is not None
+                        self._step_loads_history[step] = self._current_step_loads
+
+                    # Record the time step's checked values (warning the first time one
+                    # is out of range), and keep its largest strength, which the next
+                    # time steps' strength growth is measured against.
+                    if self._run_check_monitor is not None:
+                        largest = float(
+                            np.max(np.abs(self._current_bound_vortex_strengths))
+                        )
+                        # The accepted solve's strength growth over the largest of every
+                        # finished time step (none at the first), checked before the
+                        # coupling carries its loads into the dynamics.
+                        growth: float | None = None
+                        if (
+                            step >= self._first_growth_step
+                            and self._largest_accepted_strength > 0.0
+                        ):
+                            growth = largest / self._largest_accepted_strength
+                        self._run_check_monitor.check_solve(
+                            step, None, growth, True, self._flight_state
+                        )
+                        self._run_check_monitor.record_step(
+                            step,
+                            self.current_operating_point.alpha,
+                            largest,
+                            growth,
+                            self._step_condition_numbers.get(step),
+                        )
+                        self._largest_accepted_strength = max(
+                            self._largest_accepted_strength, largest
+                        )
+
+                    # Hook: Subclasses may inject work between load calculation and wake
+                    # shedding (e.g. coupled problems update the next step's geometry
+                    # from this step's solver results).
+                    self._update_next_step_hook(step)
+
+                    # Shed ring vortices into the wake.
+                    _logger.debug(
+                        _logging.indent() + "Shedding ring vortices into the wake"
                     )
-                    self.current_airplanes = current_problem.airplanes
-                    self.current_operating_point = current_problem.operating_point
-                self._currentVInf_GP1__E = self.current_operating_point.vInf_GP1__E
-                _logger.debug(
-                    _logging.indent()
-                    + "Beginning time step "
-                    + str(self._current_step)
-                    + " out of "
-                    + str(self.num_steps - 1)
-                )
+                    self._populate_next_airplanes_wake()
 
-                # Reinitialize the per step working arrays, collapse the geometry, solve
-                # the bound ring vortex circulation, and (past the first results step)
-                # calculate the loads for this time step.
-                self._evaluate_step_aerodynamics()
+                    # Snapshot this step's solved bound ring vortex strengths so the
+                    # next step can use them as the "last" strengths in its
+                    # _calculate_loads (for the unsteady force term and the back leg
+                    # effective strength). The copy is needed because the next step will
+                    # rebind _current_bound_vortex_strengths to a new array.
+                    self._last_bound_vortex_strengths = (
+                        self._current_bound_vortex_strengths.copy()
+                    )
 
-                # Changed for the arrays rewrite: the array path keeps this time step's
-                # official loads, before a coupled problem's trials overwrite the
-                # solver's, and writes them onto the objects when the run ends.
+                    # Update the progress bar based on this time step's predicted
+                    # approximate, relative computing time.
+                    bar.update(n=float(approx_times[step + 1]))
+
+            except run_checks.RunStoppedError:
+                if self._run_check_monitor is not None:
+                    self._run_check_monitor.summarize(self._current_step)
                 if self._use_arrays:
-                    assert self._step_loads_history is not None
-                    self._step_loads_history[step] = self._current_step_loads
+                    self._write_array_results_to_objects(self._current_step)
+                raise
 
-                # Hook: Subclasses may inject work between load calculation and wake
-                # shedding (e.g. coupled problems update the next step's geometry from
-                # this step's solver results).
-                self._update_next_step_hook(step)
-
-                # Shed ring vortices into the wake.
-                _logger.debug(
-                    _logging.indent() + "Shedding ring vortices into the wake"
-                )
-                self._populate_next_airplanes_wake()
-
-                # Snapshot this step's solved bound ring vortex strengths so the next
-                # step can use them as the "last" strengths in its _calculate_loads (for
-                # the unsteady force term and the back leg effective strength). The copy
-                # is needed because the next step will rebind
-                # _current_bound_vortex_strengths to a new array.
-                self._last_bound_vortex_strengths = (
-                    self._current_bound_vortex_strengths.copy()
-                )
-
-                # Update the progress bar based on this time step's predicted
-                # approximate, relative computing time.
-                bar.update(n=float(approx_times[step + 1]))
+            # Summarize the run's operating range checks.
+            if self._run_check_monitor is not None:
+                self._run_check_monitor.summarize(self.num_steps)
 
             _logger.debug(
                 _logging.indent() + "Calculating averaged or final forces and moments"
@@ -925,7 +1040,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
         # Mark that the solver has run.
         self._ran = True
 
-    def _write_array_results_to_objects(self) -> None:
+    def _write_array_results_to_objects(self, num_steps: int | None = None) -> None:
         """Writes the array path's kept results onto every time step's objects, when the
         run ends, and points the solver's current Airplanes and Panels at the last time
         step's, as the object path leaves them.
@@ -940,12 +1055,21 @@ class UnsteadyRingVortexLatticeMethodSolver:
         _wake_arrays.wake_grids_from_ring_vortices, which give exactly what the object
         path writes.
 
+        :param num_steps: How many time steps, from the first, to write, or None for
+            every time step. A run stopped by a run_checks.RunStoppedError writes only
+            its completed time steps. The default is None.
         :return: None
         """
         assert self._layout_plan is not None
         assert self._step_loads_history is not None
         wing_shapes = self._layout_plan.wing_shapes
-        for step in range(self.num_steps):
+        if num_steps is None:
+            num_steps = self.num_steps
+        # A stopped run has no results at or past the step it stopped at, so there is
+        # nothing to write.
+        if num_steps < 1:
+            return
+        for step in range(num_steps):
             # The object path sets each time step's wake point grids on its Wings during
             # the previous time step, so the first time step's are never set. The wake
             # ring vortex corners are the solver's own per step arrays, which it keeps
@@ -972,7 +1096,7 @@ class UnsteadyRingVortexLatticeMethodSolver:
                 wing_shapes,
             )
 
-        last_problem = self._get_steady_problem_at(self.num_steps - 1)
+        last_problem = self._get_steady_problem_at(num_steps - 1)
         self.current_airplanes = last_problem.airplanes
         self.current_operating_point = last_problem.operating_point
         self.panels = np.array(
@@ -2276,14 +2400,66 @@ class UnsteadyRingVortexLatticeMethodSolver:
                 self._current_bound_vortex_strengths = np.linalg.solve(
                     matrix, right_hand_side
                 )
+                self._check_solve(None)
                 return
+
+            # Estimate the fresh factorization's condition number, for the run checks. A
+            # refinement from a kept factorization converges only for a matrix close to
+            # that one, so estimating each fresh factorization covers every solve.
+            condition_number: float | None = None
+            if self._run_check_monitor is not None:
+                condition_number = _condition_number_estimate(lu_and_pivots, matrix)
 
             # Keep this factorization, labeled with its time step, for the time step's
             # later solves to refine from. It replaces any kept from an earlier time
             # step, or from a refinement at this time step that didn't converge.
             self._lu_factors = (self._current_step, lu_and_pivots)
+        else:
+            condition_number = None
 
         self._current_bound_vortex_strengths = solution
+        self._check_solve(condition_number)
+
+    def _check_solve(self, condition_number: float | None) -> None:
+        """Applies the run checks to the solve just made, a coupling trial's or a time
+        step's accepted one: keeps its time step's largest condition number, and stops
+        the run if its condition number is past the stop threshold or its strengths
+        aren't finite (see run_checks.RunChecks).
+
+        It exists so a free flight run stops at the solve where its bound system breaks
+        down, before the coupling carries the meaningless loads into the dynamics.
+
+        :param condition_number: The solve's estimated condition number, or None if it
+            was refined from an earlier factorization (or isn't estimated).
+        :return: None
+        """
+        monitor = self._run_check_monitor
+        if monitor is None:
+            return
+        step = self._current_step
+        finite = bool(np.all(np.isfinite(self._current_bound_vortex_strengths)))
+        if condition_number is not None:
+            self._step_condition_numbers[step] = max(
+                condition_number, self._step_condition_numbers.get(step, 0.0)
+            )
+        # The strength growth is checked on each time step's accepted solve only (see
+        # run_checks.RunChecks), in the run loop.
+        monitor.check_solve(step, condition_number, None, finite, self._flight_state)
+
+    def _flight_state(self) -> str:
+        """Returns a description of the flight state being solved, for the run checks'
+        messages.
+
+        :return: The description.
+        """
+        point = self._operating_point_at(self._current_step)
+        return run_checks.flight_state_text(
+            point.vCg__E,
+            point.alpha,
+            point.beta,
+            point.angles_E_to_BP1_izyx,
+            point.omegas_BP1__E,
+        )
 
     def calculate_solution_velocity(
         self,

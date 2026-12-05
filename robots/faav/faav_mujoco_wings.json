@@ -1,5 +1,5 @@
 {
-  "description": "The FAAV's wings for the MuJoCo robot model (the overlay's wings_path, faav_mujoco_overlay.json): every Ptera Software Wing of its Airplane, which multibody_airplane.build_multibody_airplane builds and places on the robot, and the main wings' physical properties, which RobotDescription reads. It holds no CAD names: the overlay names every CAD body. drive_wings has one entry per drive, in the overlay's drive order: with the \"cad\" shape, each of the drive's wings is sliced from its CAD parts (the leading edge and the membrane that the overlay's wing blocks name) in its root frame's axes, with this airfoil and meshing block; and its leading_edge, membrane, and torsional_springs blocks give the wing's physical properties (see the drive entry's description). surfaces are the tail's five surfaces, each a Wing on the airframe that multibody_airplane.cad_surface_wings slices from its CAD bodies (its plane, chord, span, and root leading edge measured from its mesh at the reference pose), which the overlay's surfaces list names by these names: this file holds no CAD names, so a CAD re-export changes only the overlay. Each side of the inverted V is a fixed fin and a ruddervator hinged behind it (hinged_to: the ruddervator's hinge is its fin's span, and it keeps the deflection the CAD exports it at), and the vertical fin points up. outboard is each surface's outboard direction in the robot's body axes (FRD: up is -z): a surface pointing left is a mirror only Wing about the tail's centerline, midway between the two centerline_surfaces' roots. Every meshing block is a wing file's: num_chordwise_panels panels along the chord with chordwise_spacing (\"uniform\" or \"cosine\"), and the span over spanwise_panel_width_m, rounded, panels with spanwise_spacing over the whole span (\"uniform\", or \"cosine\", clustered at the root and the tip), each station sliced from the CAD. A slice's chord under root_chord_m is raised to it. outline_tolerance_m (optional) adds stations where the outline bends, until the straight edges between stations stay within it (the main wing's root cutout). Each main wing starts at its membrane's inboard edge, but no nearer the centerline than 5 mm (multibody_airplane's default, or a drive wings entry's centerline_gap_m), and flaps about its hinge. The main wing's 20 mm gives it 21 spanwise panels on its 420 mm span, and the tail's 8 mm gives the fins 9, the ruddervators 20, and the vertical fin 5.",
+  "description": "The FAAV's wings for the MuJoCo robot model (the overlay's wings_path, faav_mujoco_overlay.json): every Ptera Software Wing of its Airplane, which multibody_airplane.build_multibody_airplane builds and places on the robot, and the main wings' physical properties, which RobotDescription reads. It holds no CAD names: the overlay names every CAD body. drive_wings has one entry per drive, in the overlay's drive order: with the \"cad\" shape, each of the drive's wings is sliced from its CAD parts (the leading edge and the membrane that the overlay's wing blocks name) in its root frame's axes, with this airfoil and meshing block; and its leading_edge, membrane, and torsional_springs blocks give the wing's physical properties (see the drive entry's description). surfaces are the tail's three surfaces (the two ruddervators and the vertical fin), each a Wing on the airframe that multibody_airplane.cad_surface_wings slices from its CAD bodies (its plane, chord, span, and root leading edge measured from its mesh at the reference pose), which the overlay's surfaces list names by these names: this file holds no CAD names, so a CAD re-export changes only the overlay. Each side of the inverted V is a fixed fin with a ruddervator hinged behind it; each ruddervator keeps the deflection the CAD exports it at, and the vertical fin points up. outboard is each surface's outboard direction in the robot's body axes (FRD: up is -z): a surface pointing left is a mirror only Wing about the tail's centerline, midway between the two centerline_surfaces' roots. Every meshing block is a wing file's: num_chordwise_panels panels along the chord with chordwise_spacing (\"uniform\" or \"cosine\"), and the span over spanwise_panel_width_m, rounded, panels with spanwise_spacing over the whole span (\"uniform\", or \"cosine\", clustered at the root and the tip), each station sliced from the CAD. A slice's chord under root_chord_m is raised to it. outline_tolerance_m (optional) adds stations where the outline bends, until the straight edges between stations stay within it (the main wing's root cutout). Each main wing starts at its membrane's inboard edge, but no nearer the centerline than 5 mm (multibody_airplane's default, or a drive wings entry's centerline_gap_m), and flaps about its hinge. The main wing's 20 mm gives it 21 spanwise panels on its 420 mm span, and the tail's 8 mm gives the ruddervators 19 and the vertical fin 5. For now (2026-12-03), the inverted V's fixed fins are left out of the Ptera Software model (their mass stays in the MuJoCo model): as separate Wings each fin shed its wake straight onto its ruddervator, hinged right behind it, which threw that wake's points, and the ruddervators are most of the tail's area (110 against 31 cm^2 a side). Each ruddervator is measured from its own plate, and the two are the tail's centerline pair.",
   "format_version": 1,
   "drive_wings": [
     {
@@ -25,31 +25,17 @@
       }
     }
   ],
-  "centerline_surfaces": ["Right Tail Fin", "Left Tail Fin"],
+  "centerline_surfaces": ["Right Tail Ruddervator", "Left Tail Ruddervator"],
   "surfaces": [
-    {
-      "name": "Right Tail Fin",
-      "outboard": [0.0, 1.0, 0.0],
-      "airfoil": "naca0012",
-      "meshing": {"num_chordwise_panels": 4, "chordwise_spacing": "uniform", "spanwise_panel_width_m": 0.008, "spanwise_spacing": "uniform", "root_chord_m": 0.004}
-    },
     {
       "name": "Right Tail Ruddervator",
       "outboard": [0.0, 1.0, 0.0],
-      "hinged_to": "Right Tail Fin",
-      "airfoil": "naca0012",
-      "meshing": {"num_chordwise_panels": 4, "chordwise_spacing": "uniform", "spanwise_panel_width_m": 0.008, "spanwise_spacing": "uniform", "root_chord_m": 0.004}
-    },
-    {
-      "name": "Left Tail Fin",
-      "outboard": [0.0, -1.0, 0.0],
       "airfoil": "naca0012",
       "meshing": {"num_chordwise_panels": 4, "chordwise_spacing": "uniform", "spanwise_panel_width_m": 0.008, "spanwise_spacing": "uniform", "root_chord_m": 0.004}
     },
     {
       "name": "Left Tail Ruddervator",
       "outboard": [0.0, -1.0, 0.0],
-      "hinged_to": "Left Tail Fin",
       "airfoil": "naca0012",
       "meshing": {"num_chordwise_panels": 4, "chordwise_spacing": "uniform", "spanwise_panel_width_m": 0.008, "spanwise_spacing": "uniform", "root_chord_m": 0.004}
     },

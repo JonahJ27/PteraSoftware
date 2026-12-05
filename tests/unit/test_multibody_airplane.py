@@ -415,6 +415,29 @@ class TestCadSlicing(unittest.TestCase):
         probes = np.array([1e-5, 0.05, 0.1, 0.15 - 1e-5])
         npt.assert_allclose(leading_edges, -0.002 + 0.002 * probes / 0.15, atol=1e-12)
 
+    def test_refinement_adds_no_strip_narrower_than_half_a_panel(self) -> None:
+        """Test that refining a sharply curved outline adds stations where it bends but
+        none closer together than half the panel width, however tight the tolerance (a
+        narrower strip makes the bound system poorly conditioned)."""
+        width = 0.02
+
+        def cut_at(station: float) -> tuple[float, float]:
+            # A trailing edge that curves sharply near the tip, as the FAAV's does.
+            return 0.0, 0.1 * np.sqrt(max(0.1 - station, 0.0) / 0.1)
+
+        for tolerance in (5e-4, 1e-6):
+            with self.subTest(tolerance=tolerance):
+                stations = mba._refined_stations(
+                    np.linspace(0.0, 0.1, 6),
+                    cut_at,
+                    tolerance,
+                    mba._NARROWEST_STRIP_FRACTION * width,
+                )
+                self.assertGreater(len(stations), 6)
+                self.assertGreaterEqual(
+                    float(np.min(np.diff(stations))), 0.5 * width - 1e-12
+                )
+
     def test_a_spar_ahead_of_a_root_cutout_is_not_the_leading_edge(self) -> None:
         """Test that a wing's leading edge is its spar's only where the spar touches the
         membrane (within 3 mm): at a station where the membrane starts 100 mm aft (a

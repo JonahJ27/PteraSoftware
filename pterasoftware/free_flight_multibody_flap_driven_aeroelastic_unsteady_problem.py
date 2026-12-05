@@ -38,6 +38,7 @@ from . import (
 from . import geometry
 from . import operating_point as operating_point_mod
 from . import robot_description as robot_description_mod
+from . import run_checks as run_checks_mod
 from .movements import flap_driven_aeroelastic_wing_movement as flap_wing_movement_mod
 from .movements import free_flight_movement as free_flight_movement_mod
 
@@ -157,6 +158,7 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
         approximations: approximations_mod.Approximations | None = None,
         mujoco_step_s: float = _DEFAULT_MUJOCO_STEP_S,
         control_period_s: float | None = None,
+        run_checks: run_checks_mod.RunChecks | None = None,
     ) -> None:
         """The initialization method.
 
@@ -193,6 +195,8 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
             default is 2.5e-4.
         :param control_period_s: The controllers' period, in seconds, or None for
             continuous control (see RobotFlapDrives). The default is None.
+        :param run_checks: See FreeFlightFlapDrivenAeroelasticUnsteadyProblem. The
+            default is None, which uses the measured thresholds.
         :return: None
         """
         if not isinstance(robot, robot_description_mod.RobotDescription):
@@ -222,6 +226,7 @@ class FreeFlightMultibodyFlapDrivenAeroelasticUnsteadyProblem(
             step_discards=step_discards,
             use_analytical_spring_solver=use_analytical_spring_solver,
             approximations=approximations,
+            run_checks=run_checks,
         )
 
         # The parent seeds each transmission torque history with its FlapDrive model's

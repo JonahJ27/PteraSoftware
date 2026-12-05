@@ -45,6 +45,12 @@ _MAX_RERENDER_ATTEMPTS = 2
 # file it is shrinking, so it needs the destination the example chose.
 _MANAGED_KWARGS = {"solver", "unsteady_solver", "save", "quality", "testing"}
 
+# The examples whose outputs aren't kept: each runs on a robot's CAD export, which isn't
+# in this repository, so its outputs (which come from the CAD) mustn't be committed. A
+# machine without the export would skip them anyway (each exits without it), but one
+# with it would write them into the output tree.
+_SKIPPED_EXAMPLES = {"free_flight_flap_driven_faav_mujoco.py"}
+
 # The destinations draw and animate write to when an example names none.
 _DEFAULT_DRAW_PATH = "draw.webp"
 _DEFAULT_ANIMATE_PATH = "animate.webp"
@@ -257,9 +263,14 @@ def _rerender_oversized_webps(output_subdir: Path, script_path: Path) -> None:
 def _discover_examples() -> list[Path]:
     """Discovers all example scripts in the examples directory.
 
-    :return: A sorted list of Paths to example scripts, excluding __init__.py.
+    :return: A sorted list of Paths to example scripts, excluding __init__.py and the
+        examples in _SKIPPED_EXAMPLES.
     """
-    return sorted(p for p in EXAMPLES_DIR.glob("*.py") if p.name != "__init__.py")
+    return sorted(
+        p
+        for p in EXAMPLES_DIR.glob("*.py")
+        if p.name != "__init__.py" and p.name not in _SKIPPED_EXAMPLES
+    )
 
 
 def _run_example(script_path: Path, output_subdir: Path) -> bool:
@@ -313,6 +324,9 @@ def main() -> int:
         if not script_path.exists():
             print(f"Example not found: {script_path}")
             return 1
+        if script_path.name in _SKIPPED_EXAMPLES:
+            print(f"{script_path.name}'s outputs aren't kept (see _SKIPPED_EXAMPLES).")
+            return 0
         examples = [script_path]
     else:
         examples = _discover_examples()

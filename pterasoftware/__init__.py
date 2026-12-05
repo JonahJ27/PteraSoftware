@@ -13,6 +13,7 @@ import pterasoftware.motor_saturation
 import pterasoftware.movements
 import pterasoftware.operating_point
 import pterasoftware.problems
+import pterasoftware.run_checks
 
 # Static imports of every lazily loaded name, visible only to type checkers. Without
 # these, any name resolved through __getattr__ is typed as Any, so every use of the lazy
